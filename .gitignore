@@ -24,3 +24,4 @@ perfetto-*.tar
 
 .DS_Store
 .expert
+*.pftrace
