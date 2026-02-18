@@ -4,16 +4,25 @@ defmodule Perfetto.ExUnitFormatter do
 
   ## Usage
 
-  Add to your ExUnit configuration in `test/test_helper.exs`:
+      mix test --formatter Perfetto.ExUnitFormatter
+
+  Or add to your ExUnit configuration in `test/test_helper.exs`:
 
       ExUnit.start(formatters: [ExUnit.CLIFormatter, Perfetto.ExUnitFormatter])
 
+  The output can be loaded directly into https://ui.perfetto.dev/
+
   ## Configuration
+
+  Environment variables (highest priority):
+
+    * `PERFETTO_OUTPUT` - full output file path, skips auto-generated name
+    * `PERFETTO_OUTPUT_PREFIX` - prefix for the auto-generated file name
+
+  Application config (fallback):
 
       config :perfetto, Perfetto.ExUnitFormatter,
         output_prefix: "exunit_trace_"
-
-  The output can be loaded directly into https://ui.perfetto.dev/
   """
 
   use GenServer
@@ -24,13 +33,8 @@ defmodule Perfetto.ExUnitFormatter do
 
   @impl true
   def init(_opts) do
-    output_prefix =
-      Application.get_env(:perfetto, __MODULE__, [])
-      |> Keyword.get(:output_prefix, @default_output_prefix)
-
     {:ok,
      %{
-       output_prefix: output_prefix,
        start_ts: nil,
        modules: %{},
        tests: %{},
@@ -92,7 +96,7 @@ defmodule Perfetto.ExUnitFormatter do
   def handle_cast({:suite_finished, _times_us}, state) do
     packets = generate_packets(state)
     {:ok, iodata} = Perfetto.encode(packets)
-    output_path = state.output_prefix <> project_name() <> "_" <> timestamp_suffix() <> ".pftrace"
+    output_path = output_path()
     File.write!(output_path, iodata)
     IO.puts("\nPerfetto trace written to #{output_path}")
     {:noreply, state}
@@ -147,6 +151,23 @@ defmodule Perfetto.ExUnitFormatter do
 
     suite_name = "ExUnit: " <> project_name()
     [Perfetto.describe_slice_track(@suite_track_uuid, suite_name) | module_packets ++ test_packets]
+  end
+
+  defp output_path do
+    cond do
+      path = System.get_env("PERFETTO_OUTPUT") -> path
+      prefix = System.get_env("PERFETTO_OUTPUT_PREFIX") -> auto_path(prefix)
+      true -> auto_path(app_config_prefix())
+    end
+  end
+
+  defp auto_path(prefix) do
+    prefix <> project_name() <> "_" <> timestamp_suffix() <> ".pftrace"
+  end
+
+  defp app_config_prefix do
+    Application.get_env(:perfetto, __MODULE__, [])
+    |> Keyword.get(:output_prefix, @default_output_prefix)
   end
 
   defp now, do: System.monotonic_time(:nanosecond)

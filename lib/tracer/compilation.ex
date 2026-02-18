@@ -2,34 +2,36 @@ defmodule Perfetto.Tracer.CompilationTracer do
   @moduledoc """
   A compilation tracer that dumps events to a JSONL file.
 
-  This tracer captures Elixir compiler events and writes them asynchronously
+  Captures Elixir compiler events and writes them asynchronously
   to a JSONL file to avoid slowing down compilation.
-
-  ## Configuration
-
-  Configure the tracer in your config:
-
-      config :helpers, Helpers.CompilationTracer,
-        output_path: "/tmp/compilation_trace.jsonl"
 
   ## Usage
 
-  Add to your mix.exs to enable during compilation:
+  Add to your `mix.exs` to enable during compilation:
 
       def project do
         [
           # ...
-          elixirc_options: [tracers: [Helpers.CompilationTracer]]
+          elixirc_options: [tracers: [Perfetto.Tracer.CompilationTracer]]
         ]
       end
 
-  Or enable at runtime:
+  ## Configuration
 
-      Code.put_compiler_option(:tracers, [Helpers.CompilationTracer])
+  Environment variables (highest priority):
+
+    * `PERFETTO_COMPILE_TRACE_OUTPUT` - output file path for the JSONL trace
+
+  Application config (fallback):
+
+      config :perfetto, Perfetto.Tracer.CompilationTracer,
+        output_path: "compilation_trace.jsonl"
+
+  Default: `compilation_trace.jsonl` in the current directory.
 
   ## Output Format
 
-  Each line is a JSON object with the following structure:
+  Each line is a JSON object:
 
       {"timestamp":"2024-01-15T10:30:45.123456Z","event":"remote_function","file":"lib/foo.ex","line":42,"data":{...}}
   """
@@ -42,17 +44,17 @@ defmodule Perfetto.Tracer.CompilationTracer do
   """
   @spec trace(term(), Macro.Env.t()) :: :ok
   def trace(event, env) do
-    Helpers.CompilationTracer.Writer.write_event(event, env)
+    Perfetto.Tracer.CompilationTracer.Writer.write_event(event, env)
     :ok
   end
 end
 
-defmodule Helpers.CompilationTracer.Writer do
+defmodule Perfetto.Tracer.CompilationTracer.Writer do
   @moduledoc false
 
   use GenServer
 
-  @default_output_path "/tmp/compilation_trace.jsonl"
+  @default_output_path "compilation_trace.jsonl"
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -104,7 +106,14 @@ defmodule Helpers.CompilationTracer.Writer do
   end
 
   defp get_output_path do
-    Application.get_env(:helpers, __MODULE__, [])
+    cond do
+      path = System.get_env("PERFETTO_COMPILE_TRACE_OUTPUT") -> path
+      true -> app_config_path()
+    end
+  end
+
+  defp app_config_path do
+    Application.get_env(:perfetto, Perfetto.Tracer.CompilationTracer, [])
     |> Keyword.get(:output_path, @default_output_path)
   end
 
