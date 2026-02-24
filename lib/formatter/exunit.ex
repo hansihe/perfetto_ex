@@ -36,20 +36,12 @@ defmodule Perfetto.ExUnitFormatter do
 
   @default_output_prefix "exunit_trace_"
   @suite_track_uuid 1000
-  @module_track_uuid_start 2000
 
   @impl true
   def init(_opts) do
     {:ok,
      %{
-       start_ts: nil,
-       end_ts: nil,
-       realtime_offset: nil,
-       modules: %{},
-       tests: %{},
-       next_uuid: @module_track_uuid_start,
        test_states: %{},
-       test_to_pid: %{},
        writer: nil,
        output_path: nil
      }}
@@ -77,62 +69,37 @@ defmodule Perfetto.ExUnitFormatter do
     {:noreply,
      %{
        state
-       | start_ts: mono,
-         end_ts: nil,
-         realtime_offset: offset,
-         modules: %{},
-         tests: %{},
-         next_uuid: @module_track_uuid_start,
-         test_states: %{},
-         test_to_pid: %{},
+       | test_states: %{},
          writer: writer,
          output_path: path
      }}
   end
 
-  def handle_cast({:module_started, test_module}, state) do
-    uuid = state.next_uuid
-
-    modules =
-      Map.put(state.modules, test_module.name, %{start_ts: now(), end_ts: nil, uuid: uuid})
-
-    Writer.write_packets(state.writer, [
-      Perfetto.describe_slice_track(uuid, "test",
-        parent_uuid: @suite_track_uuid,
-        sequence_id: uuid
-      )
-    ])
-
-    {:noreply, %{state | modules: modules, next_uuid: uuid + 1}}
+  def handle_cast({:module_started, _test_module}, state) do
+    # Module discovery is now handled by Writer via Runner traces
+    {:noreply, state}
   end
 
   def handle_cast({:module_finished, test_module}, state) do
-    modules =
-      case Map.get(state.modules, test_module.name) do
-        nil -> state.modules
-        info -> Map.put(state.modules, test_module.name, %{info | end_ts: now()})
-      end
-
-    state = %{state | modules: modules}
     module_name = test_module.name
-    module_info = Map.fetch!(state.modules, module_name)
 
-    # Collect test data for this module, then clean up
-    flushed_test_keys =
-      for {{mod, _name} = key, _data} <- state.tests, mod == module_name, do: key
+    # Collect test_states for this module, send to writer
+    module_test_states =
+      for {{mod, _name} = key, test_state} <- state.test_states,
+          mod == module_name,
+          into: %{},
+          do: {key, test_state}
 
     Writer.flush_module(state.writer, %{
       module_name: module_name,
-      module_info: module_info,
-      modules: state.modules,
-      tests: state.tests,
-      test_states: state.test_states
+      test_states: module_test_states
     })
 
-    cleaned_tests = Map.drop(state.tests, flushed_test_keys)
-    cleaned_test_states = Map.drop(state.test_states, flushed_test_keys)
+    # Clean up test_states for this module
+    flushed_keys = Map.keys(module_test_states)
+    cleaned_test_states = Map.drop(state.test_states, flushed_keys)
 
-    {:noreply, %{state | tests: cleaned_tests, test_states: cleaned_test_states}}
+    {:noreply, %{state | test_states: cleaned_test_states}}
   end
 
   def handle_cast({:test_started, _test}, state) do
@@ -142,33 +109,19 @@ defmodule Perfetto.ExUnitFormatter do
   def handle_cast({:test_finished, test}, state) do
     key = {test.module, test.name}
     test_states = Map.put(state.test_states, key, test.state)
-
-    tests =
-      if Map.has_key?(state.tests, key) do
-        state.tests
-      else
-        end_ts = now()
-        duration_ns = (test.time || 0) * 1000
-        start_ts = end_ts - duration_ns
-        Map.put(state.tests, key, %{start_ts: start_ts, end_ts: end_ts})
-      end
-
-    {:noreply, %{state | test_states: test_states, tests: tests}}
+    {:noreply, %{state | test_states: test_states}}
   end
 
   def handle_cast({:suite_finished, _times_us}, state) do
-    end_ts = now()
     suite_name = "ExUnit: " <> project_name()
 
     {:ok, output_path} =
       Writer.flush_suite(state.writer, %{
-        start_ts: state.start_ts,
-        end_ts: end_ts,
         suite_name: suite_name
       })
 
     IO.puts("\nPerfetto trace written to #{output_path}")
-    {:noreply, %{state | end_ts: end_ts, writer: nil}}
+    {:noreply, %{state | writer: nil}}
   end
 
   def handle_cast(_msg, state) do

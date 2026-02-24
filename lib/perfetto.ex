@@ -45,12 +45,10 @@ defmodule Perfetto do
       )
   """
 
-  @perfetto_schema (
-    "protos/perfetto_trace.binpb"
-    |> File.read!()
-    |> MiniPB.decode_descriptor_set!()
-    |> MiniPB.compile()
-  )
+  @perfetto_schema "protos/perfetto_trace.binpb"
+                   |> File.read!()
+                   |> MiniPB.decode_descriptor_set!()
+                   |> MiniPB.compile()
 
   @default_sequence_id 1
 
@@ -78,6 +76,8 @@ defmodule Perfetto do
   ## Options
 
     * `:parent_uuid` - UUID of the parent track
+    * `:child_ordering` - ordering of child tracks: `:lexicographic`, `:chronological`, or `:explicit`
+    * `:sibling_order_rank` - integer rank for explicit ordering (lower = earlier, only when parent uses `:explicit`)
   """
   def describe_slice_track(uuid, name, opts \\ []) do
     {sequence_id, opts} = Keyword.pop(opts, :sequence_id, @default_sequence_id)
@@ -85,6 +85,8 @@ defmodule Perfetto do
     descriptor =
       %{uuid: uuid, static_or_dynamic_name: {:name, name}}
       |> put_opt(:parent_uuid, opts)
+      |> put_child_ordering(opts)
+      |> put_opt(:sibling_order_rank, opts)
 
     packet(%{data: {:track_descriptor, descriptor}}, sequence_id)
   end
@@ -179,6 +181,8 @@ defmodule Perfetto do
   ## Options
 
     * `:name` - name of the instant event
+    * `:flow_ids` - list of flow IDs
+    * `:terminating_flow_ids` - list of flow IDs that terminate at this instant
     * `:callstack` - list of frame maps for inline callstack (see `Perfetto.Stacktrace`)
     * `:callstack_iid` - interned callstack ID (see `Perfetto.Interner`)
     * `:debug` - debug annotations as a map or keyword list (see "Debug Annotations" below)
@@ -189,6 +193,8 @@ defmodule Perfetto do
     event =
       %{type: :TYPE_INSTANT, track_uuid: track_uuid}
       |> put_event_name(opts)
+      |> put_flow_ids(opts)
+      |> put_terminating_flow_ids(opts)
       |> put_callstack(opts)
       |> put_debug_annotations(opts)
 
@@ -230,13 +236,30 @@ defmodule Perfetto do
 
   # Wraps fields into a TracePacket with the sequence ID set.
   defp packet(fields, sequence_id) do
-    Map.put(fields, :optional_trusted_packet_sequence_id, {:trusted_packet_sequence_id, sequence_id})
+    Map.put(
+      fields,
+      :optional_trusted_packet_sequence_id,
+      {:trusted_packet_sequence_id, sequence_id}
+    )
   end
 
   defp put_opt(map, key, opts) do
     case Keyword.get(opts, key) do
       nil -> map
       value -> Map.put(map, key, value)
+    end
+  end
+
+  @child_ordering_map %{
+    lexicographic: :LEXICOGRAPHIC,
+    chronological: :CHRONOLOGICAL,
+    explicit: :EXPLICIT
+  }
+
+  defp put_child_ordering(descriptor, opts) do
+    case Keyword.get(opts, :child_ordering) do
+      nil -> descriptor
+      ordering -> Map.put(descriptor, :child_ordering, Map.fetch!(@child_ordering_map, ordering))
     end
   end
 
@@ -277,9 +300,14 @@ defmodule Perfetto do
 
   defp put_callstack(event, opts) do
     case {Keyword.get(opts, :callstack), Keyword.get(opts, :callstack_iid)} do
-      {nil, nil} -> event
-      {frames, nil} when is_list(frames) -> Map.put(event, :callstack_field, {:callstack, %{frames: frames}})
-      {nil, iid} when is_integer(iid) -> Map.put(event, :callstack_field, {:callstack_iid, iid})
+      {nil, nil} ->
+        event
+
+      {frames, nil} when is_list(frames) ->
+        Map.put(event, :callstack_field, {:callstack, %{frames: frames}})
+
+      {nil, iid} when is_integer(iid) ->
+        Map.put(event, :callstack_field, {:callstack_iid, iid})
     end
   end
 
@@ -348,11 +376,16 @@ defmodule Perfetto do
   end
 
   defp debug_annotation_value(value) when is_boolean(value), do: %{value: {:bool_value, value}}
-  defp debug_annotation_value(value) when is_integer(value) and value >= 0, do: %{value: {:uint_value, value}}
+
+  defp debug_annotation_value(value) when is_integer(value) and value >= 0,
+    do: %{value: {:uint_value, value}}
+
   defp debug_annotation_value(value) when is_integer(value), do: %{value: {:int_value, value}}
   defp debug_annotation_value(value) when is_float(value), do: %{value: {:double_value, value}}
   defp debug_annotation_value(value) when is_binary(value), do: %{value: {:string_value, value}}
-  defp debug_annotation_value(value) when is_atom(value), do: %{value: {:string_value, Atom.to_string(value)}}
+
+  defp debug_annotation_value(value) when is_atom(value),
+    do: %{value: {:string_value, Atom.to_string(value)}}
 
   defp debug_annotation_value(value) when is_map(value) do
     %{dict_entries: build_debug_annotations(value)}

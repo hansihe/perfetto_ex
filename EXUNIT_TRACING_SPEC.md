@@ -35,13 +35,15 @@ ExUnit Runner process
 
 All are private functions — require `:local` flag on `trace_pattern`.
 
-| Function | Arity | Span type | Runs in |
-|----------|-------|-----------|---------|
-| `ExUnit.Runner.run/2` | 2 | suite | Runner process |
-| `ExUnit.Runner.run_module/5` | 5 | module | Module process (spawned) |
-| `ExUnit.Runner.run_setup_all/4` | 4 | setup_all | Module process |
-| `ExUnit.Runner.exec_test_setup/2` | 2 | test_setup | Test process (spawned) |
-| `ExUnit.Runner.exec_test/3` | 3 | test_body | Test process |
+| Function | Arities | Span type | Runs in |
+|----------|---------|-----------|---------|
+| `ExUnit.Runner.run` | 2 | suite | Runner process |
+| `ExUnit.Runner.run_module` | 2, 3, 4, 5 | module | Module process (spawned) |
+| `ExUnit.Runner.run_setup_all` | 2, 4 | setup_all | Module process |
+| `ExUnit.Runner.exec_test_setup` | 2 | test_setup | Test process (spawned) |
+| `ExUnit.Runner.exec_test` | 2 | test_body | Test process |
+
+**Note on arity variance across Elixir versions:** The arity of `run_module` and `run_setup_all` varies across Elixir versions (e.g. Elixir 1.16.x uses `run_module/2`, while 1.17+ may use arities 3–5). The implementation calls `trace_pattern` for each known arity and checks the return value — 0 means the function doesn't exist at that arity in the current version, which is silently skipped. At least one `run_module` arity should match in any supported version.
 
 ### Match specs
 
@@ -52,15 +54,21 @@ Each match spec requests `{:exception_trace}` (which subsumes `{:return_trace}` 
 [{:_, [], [{:exception_trace}]}]
 ```
 
-**`run_module/5`** — extract module name (arg 2):
+**`run_module`** — extract module name (arg 2, all arities):
 ```elixir
-# run_module(config, module, async?, group, params)
+# arity 2: run_module(config, module)
+[{[:_, :"$1"], [], [{:exception_trace}, {:message, :"$1"}]}]
+# arity 3: run_module(config, module, tests)
+[{[:_, :"$1", :_], [], [{:exception_trace}, {:message, :"$1"}]}]
+# arity 4: run_module(config, module, async?, params)
+[{[:_, :"$1", :_, :_], [], [{:exception_trace}, {:message, :"$1"}]}]
+# arity 5: run_module(config, module, async?, group, params)
 [{[:_, :"$1", :_, :_, :_], [], [{:exception_trace}, {:message, :"$1"}]}]
 ```
 
-Trace messages will carry the module atom (e.g. `MyApp.UserTest`).
+Trace messages will carry the module atom (e.g. `MyApp.UserTest`). Each arity is tried via `trace_pattern`; those returning 0 (not found) are silently skipped.
 
-**`run_setup_all/4`** — no args needed (correlate to module by pid):
+**`run_setup_all`** (arities 2 and 4) — no args needed (correlate to module by pid):
 ```elixir
 [{:_, [], [{:exception_trace}]}]
 ```
@@ -70,15 +78,13 @@ Trace messages will carry the module atom (e.g. `MyApp.UserTest`).
 [{:_, [], [{:exception_trace}]}]
 ```
 
-**`exec_test/3`** — extract test struct (arg 1) to get module + test name:
+**`exec_test/2`** — extract test struct (arg 1) to get module + test name:
 ```elixir
 # exec_test(test, context) where test is %ExUnit.Test{module: m, name: n}
 [{[:"$1", :_], [], [{:exception_trace}, {:message, :"$1"}]}]
 ```
 
 The message will be the `%ExUnit.Test{}` struct. Extract `.module` and `.name` from it when processing.
-
-**Note on exec_test arity**: The lifecycle doc lists `exec_test/3` with signature `exec_test(module, test_name, context)` in one place and as a general "calls `apply(module, test_name, [context])`" in another. Verify actual arity and arg positions during implementation. The match spec must match the real function head.
 
 ---
 
@@ -92,11 +98,14 @@ In `init/1`:
 :erlang.trace(:all, true, [:call, :monotonic_timestamp, :set_on_spawn, :procs])
 
 # 2. Set trace patterns (all :local since these are private fns)
+#    Try all known arities; trace_pattern returns 0 for non-existent arities.
 :erlang.trace_pattern({ExUnit.Runner, :run, 2}, ms_suite, [:local])
-:erlang.trace_pattern({ExUnit.Runner, :run_module, 5}, ms_module, [:local])
-:erlang.trace_pattern({ExUnit.Runner, :run_setup_all, 4}, ms_setup_all, [:local])
+# run_module: try arities 2, 3, 4, 5
+:erlang.trace_pattern({ExUnit.Runner, :run_module, arity}, ms_module, [:local])
+# run_setup_all: try arities 2, 4
+:erlang.trace_pattern({ExUnit.Runner, :run_setup_all, arity}, ms_setup_all, [:local])
 :erlang.trace_pattern({ExUnit.Runner, :exec_test_setup, 2}, ms_test_setup, [:local])
-:erlang.trace_pattern({ExUnit.Runner, :exec_test, 3}, ms_test_body, [:local])
+:erlang.trace_pattern({ExUnit.Runner, :exec_test, 2}, ms_test_body, [:local])
 ```
 
 ### Trace flags explained
@@ -139,15 +148,21 @@ Where `class` is `:error`, `:exit`, or `:throw`. This fires when the function ex
 {:trace_ts, pid, :exit, reason, timestamp_ns}
 ```
 
-### Other `:procs` messages (ignored)
+### Process spawn (from `:procs` flag)
 ```elixir
 {:trace_ts, pid, :spawn, pid2, {m, f, args}, timestamp_ns}
+```
+
+Used to detect async process spawns from tests. If `pid` has an open test span, record the spawn for instant event + flow arrow emission.
+
+### Other `:procs` messages (ignored)
+```elixir
 {:trace_ts, pid, :link, pid2, timestamp_ns}
 {:trace_ts, pid, :unlink, pid2, timestamp_ns}
 # etc.
 ```
 
-Filter in `handle_info`: only act on `:call`, `:return_from`, `:exception_from`, and `:exit`. Ignore everything else.
+Filter in `handle_info`: only act on `:call`, `:return_from`, `:exception_from`, `:exit`, and `:spawn`. Ignore everything else.
 
 ### Timestamp format
 
@@ -221,34 +236,51 @@ Once a span is closed (moved to completed), ignore duplicate close signals for t
 
 ## Track Assignment (Flamechart Lanes)
 
-Perfetto uses **tracks** to place spans on horizontal lanes.
+Perfetto uses **tracks** to place spans on horizontal lanes. When multiple `TrackDescriptor` packets share the same `name` but have different `uuid`s, Perfetto creates independent nesting contexts within a single UI lane. We exploit this for dense visualization.
 
 | Span type | Track strategy |
 |-----------|---------------|
-| **suite** | Single top-level track: `"Suite"` |
-| **module** | One track per module process. Label: `inspect(module)`. Async modules get parallel tracks; sync modules get sequential tracks (reuse is fine). |
-| **setup_all** | Child track under the module track |
-| **test_setup, test_body** | Child track under the module track, one sub-track per test. Or: flatten setup + body onto a single test sub-track since they're sequential within a test process. |
+| **suite** | Single track: name `"Suite"`, one UUID. |
+| **module** | All modules share the track name `"Modules"`. Each module gets its own UUID. Spans within a module (setup_all, test_setup, test_body) nest within that module's track context. Since tests run sequentially within a module, nesting is strict. Async modules overlap in time on the same lane; sync modules are sequential. |
+| **setup_all** | Span on the module's track (same UUID), nested inside the module span. |
+| **test_setup, test_body** | Spans on the module's track (same UUID), nested inside the module span. Setup and body are sequential within a test process, so they sit side-by-side under the module span. |
+| **spawned process** | All spawned processes share the track name `"Spawned Processes"`. Each process gets its own UUID. |
+
+### Spawn tracking
+
+When a test spawns a process (detected via `:spawn` trace messages where the parent pid has an open test span):
+
+1. Emit an **instant event** on the test's module track at the spawn timestamp.
+2. Create a new track for the spawned process (name: `"Spawned Processes"`, unique UUID).
+3. Emit a **flow arrow** from the spawn instant event to the root span on the spawned process's track, using matching `flow_ids`.
 
 Suggested Perfetto track hierarchy:
 
 ```
-Track: "Suite"
+Track: "Suite"  (single UUID)
   └─ suite span
 
-Track: "MyApp.UserTest"              (one per module process)
-  ├─ module span (full width)
-  ├─ setup_all span
-  ├─ Track: "test user creation"     (nested, one per test)
-  │   ├─ setup span
-  │   └─ test body span
-  ├─ Track: "test user deletion"
-  │   ├─ setup span
-  │   └─ test body span
+Track: "Modules"  (shared name, one UUID per module — dense single lane)
+  ├─ [uuid A] MyApp.UserTest         (module span, full width)
+  │   ├─ setup_all span
+  │   ├─ test setup "user creation"
+  │   ├─ test body "user creation"
+  │   ├─ ⚡ instant: spawn Task       (with flow_id → spawned process)
+  │   ├─ test setup "user deletion"
+  │   └─ test body "user deletion"
+  ├─ [uuid B] MyApp.OrderTest
+  │   ├─ setup_all span
+  │   ├─ test setup "checkout"
+  │   └─ test body "checkout"
+  ...
+
+Track: "Spawned Processes"  (shared name, one UUID per process)
+  ├─ [uuid C] Task<0.456.0>          (root span, flow_id ← spawn instant)
+  ├─ [uuid D] GenServer<0.789.0>
   ...
 ```
 
-Use the **pid** as the track grouping key internally, then map to human-readable names in the Perfetto output.
+Use the **pid** as the track grouping key internally, then map to human-readable names and UUIDs in the Perfetto output.
 
 ---
 
@@ -280,6 +312,9 @@ Store a `base_ts` (the first timestamp seen, from the suite `:call`) and subtrac
      open_spans: %{},          # {pid, span_type} => Span
      completed_spans: [],       # [Span]
      pid_to_module: %{},        # pid => module_name
+     pid_to_test: %{},          # pid => test_name (for spawn tracking)
+     spawns: [],                # [{parent_pid, child_pid, timestamp, flow_id}]
+     next_flow_id: 1,           # monotonic counter for flow IDs
      output_path: opts[:output_path] || "trace.perfetto"
    }
    ```
@@ -287,7 +322,9 @@ Store a `base_ts` (the first timestamp seen, from the suite `:call`) and subtrac
 
 ### `handle_info({:trace_ts, ...}, state)`
 
-Process trace messages as described in Span Construction. Match on the four message types we care about (`:call`, `:return_from`, `:exception_from`, `:exit`). Ignore all others (`:spawn`, `:link`, `:unlink`, `:register`, etc.) with a catch-all clause.
+Process trace messages as described in Span Construction. Match on the five message types we care about (`:call`, `:return_from`, `:exception_from`, `:exit`, `:spawn`). Ignore all others (`:link`, `:unlink`, `:register`, etc.) with a catch-all clause.
+
+For `:spawn` messages: if the parent pid has an open test span, record the spawn (parent pid, child pid, timestamp) for later emission as an instant event + flow arrow + spawned process track.
 
 ### `handle_cast(_, state)`
 
@@ -313,28 +350,44 @@ Optionally, handle `{:suite_finished, times_us}` to capture ExUnit's own load/as
 
 ## Perfetto Output Format
 
-Use Perfetto's JSON trace event format (aka Chrome Trace Format). Each span becomes a pair of `B` (begin) and `E` (end) events, or a single `X` (complete) event:
+Use the native Perfetto protobuf format via the existing `Perfetto` module API (`Perfetto.encode/1`, `Perfetto.describe_slice_track/3`, `Perfetto.begin_slice/3`, `Perfetto.end_slice/3`, `Perfetto.instant/3`).
 
-```json
-{"traceEvents": [
-  {"ph": "X", "name": "MyApp.UserTest", "cat": "module",
-   "ts": 0, "dur": 150000, "pid": 1, "tid": 1},
-  {"ph": "X", "name": "setup_all", "cat": "setup_all",
-   "ts": 100, "dur": 5000, "pid": 1, "tid": 1},
-  {"ph": "X", "name": "test user creation", "cat": "test_body",
-   "ts": 6000, "dur": 50000, "pid": 1, "tid": 2}
-]}
+### Track descriptors
+
+Emit `TrackDescriptor` packets for:
+
+1. **Suite track**: `Perfetto.describe_slice_track(suite_uuid, "Suite")`
+2. **Module tracks**: `Perfetto.describe_slice_track(module_uuid, "Modules")` — one per module, all sharing the name `"Modules"`
+3. **Spawned process tracks**: `Perfetto.describe_slice_track(proc_uuid, "Spawned Processes")` — one per spawned process
+
+### Spans
+
+Each completed span becomes a `begin_slice` / `end_slice` pair on the appropriate track UUID:
+
+```elixir
+Perfetto.begin_slice(track_uuid, start_ts_us, name: label)
+Perfetto.end_slice(track_uuid, end_ts_us)
 ```
 
-Where:
-- `ts` — start time in microseconds (relative to suite start)
-- `dur` — duration in microseconds
-- `pid` — mapped to Perfetto "process" (use for module grouping)
-- `tid` — mapped to Perfetto "thread" (use for test-level sub-tracks)
-- `cat` — span type, useful for filtering/coloring
-- `name` — human-readable label
+### Spawn instants and flows
 
-Alternatively, use Perfetto's native protobuf format (`perfetto.protos.Trace`) if the project already has protobuf support. The JSON format is simpler to start with and Perfetto UI accepts both.
+For each recorded spawn:
+
+```elixir
+# Instant on the module track where the spawn occurred
+Perfetto.instant(module_track_uuid, spawn_ts_us,
+  name: "spawn #{inspect(child_pid)}",
+  flow_ids: [flow_id])
+
+# Root span on the spawned process track, with terminating flow
+Perfetto.begin_slice(spawned_proc_uuid, spawn_ts_us,
+  name: "#{inspect(child_pid)}",
+  terminating_flow_ids: [flow_id])
+```
+
+### Timestamps
+
+All timestamps are converted from monotonic nanoseconds to relative microseconds at output time (see Timestamp Conversion).
 
 ---
 
@@ -352,7 +405,7 @@ Alternatively, use Perfetto's native protobuf format (`perfetto.protos.Trace`) i
 
 6. **Trace message ordering**: Trace messages from different processes may arrive out of order. This is fine — spans are constructed per-pid and assembled into the timeline by timestamp at output time, not by arrival order.
 
-7. **The formatter's own process**: The formatter process will also match `:all` tracing. It won't call any `ExUnit.Runner` functions, so no spurious trace messages. But `:procs` events (spawn, exit) from unrelated processes will arrive in `handle_info` — filter them out (only act on `:exit` for pids that have open spans).
+7. **The formatter's own process**: The formatter process will also match `:all` tracing. It won't call any `ExUnit.Runner` functions, so no spurious trace messages. But `:procs` events (spawn, exit) from unrelated processes will arrive in `handle_info` — filter them out (only act on `:exit` for pids that have open spans, and only act on `:spawn` where the parent pid has an open test span).
 
 8. **Process killed by timeout**: When ExUnit times out a test, it uses `Process.exit(pid, :kill)`. A `:kill` signal cannot be trapped and bypasses all exception handling — neither `return_from` nor `exception_from` will fire. The `:procs` flag ensures we still get `{:trace_ts, pid, :exit, :killed, ts}` to close the span.
 
@@ -365,18 +418,29 @@ Alternatively, use Perfetto's native protobuf format (`perfetto.protos.Trace`) i
 :erlang.trace(:all, true, [:call, :monotonic_timestamp, :set_on_spawn, :procs])
 
 # Patterns (all :local, all use exception_trace for exception coverage)
+# Each arity is tried; 0 return = not found in this Elixir version, silently skipped.
 :erlang.trace_pattern({ExUnit.Runner, :run, 2},
   [{:_, [], [{:exception_trace}]}], [:local])
 
-:erlang.trace_pattern({ExUnit.Runner, :run_module, 5},
-  [{[:_, :"$1", :_, :_, :_], [], [{:exception_trace}, {:message, :"$1"}]}], [:local])
+# run_module — try arities 2, 3, 4, 5
+for {arity, ms} <- [
+  {2, [{[:_, :"$1"], [], [{:exception_trace}, {:message, :"$1"}]}]},
+  {3, [{[:_, :"$1", :_], [], [{:exception_trace}, {:message, :"$1"}]}]},
+  {4, [{[:_, :"$1", :_, :_], [], [{:exception_trace}, {:message, :"$1"}]}]},
+  {5, [{[:_, :"$1", :_, :_, :_], [], [{:exception_trace}, {:message, :"$1"}]}]}
+] do
+  :erlang.trace_pattern({ExUnit.Runner, :run_module, arity}, ms, [:local])
+end
 
-:erlang.trace_pattern({ExUnit.Runner, :run_setup_all, 4},
-  [{:_, [], [{:exception_trace}]}], [:local])
+# run_setup_all — try arities 2, 4
+for arity <- [2, 4] do
+  :erlang.trace_pattern({ExUnit.Runner, :run_setup_all, arity},
+    [{:_, [], [{:exception_trace}]}], [:local])
+end
 
 :erlang.trace_pattern({ExUnit.Runner, :exec_test_setup, 2},
   [{:_, [], [{:exception_trace}]}], [:local])
 
-:erlang.trace_pattern({ExUnit.Runner, :exec_test, 3},
+:erlang.trace_pattern({ExUnit.Runner, :exec_test, 2},
   [{[:"$1", :_], [], [{:exception_trace}, {:message, :"$1"}]}], [:local])
 ```
