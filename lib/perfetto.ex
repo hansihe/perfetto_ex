@@ -17,6 +17,17 @@ defmodule Perfetto do
 
       {:ok, iodata} = Perfetto.encode(packets)
 
+  ## Sequence IDs
+
+  All packets carry a `trusted_packet_sequence_id` that groups packets from a
+  logical writer. Packets in the same sequence must be in timestamp order.
+  Use different sequence IDs for independent tracks that may emit events
+  out of order relative to each other. Interned data (see `Perfetto.Interner`)
+  is scoped to a sequence.
+
+  Pass `sequence_id: id` as an option to any function to override the default
+  sequence ID of `1`, which is fine for simple single-writer cases.
+
   ## Debug Annotations
 
   Events accept a `:debug` option with arbitrary key-value data that will
@@ -41,7 +52,7 @@ defmodule Perfetto do
     |> MiniPB.compile()
   )
 
-  @writer_seq_id 1
+  @default_sequence_id 1
 
   @doc """
   Encodes a list of trace packets into Perfetto trace binary format.
@@ -69,11 +80,13 @@ defmodule Perfetto do
     * `:parent_uuid` - UUID of the parent track
   """
   def describe_slice_track(uuid, name, opts \\ []) do
+    {sequence_id, opts} = Keyword.pop(opts, :sequence_id, @default_sequence_id)
+
     descriptor =
       %{uuid: uuid, static_or_dynamic_name: {:name, name}}
       |> put_opt(:parent_uuid, opts)
 
-    packet(%{data: {:track_descriptor, descriptor}})
+    packet(%{data: {:track_descriptor, descriptor}}, sequence_id)
   end
 
   @doc """
@@ -85,6 +98,8 @@ defmodule Perfetto do
     * `:unit` - one of `:time_ns`, `:count`, `:size_bytes`
   """
   def describe_counter_track(uuid, name, opts \\ []) do
+    {sequence_id, opts} = Keyword.pop(opts, :sequence_id, @default_sequence_id)
+
     unit =
       case Keyword.get(opts, :unit) do
         nil -> :UNIT_UNSPECIFIED
@@ -101,7 +116,7 @@ defmodule Perfetto do
       }
       |> put_opt(:parent_uuid, opts)
 
-    packet(%{data: {:track_descriptor, descriptor}})
+    packet(%{data: {:track_descriptor, descriptor}}, sequence_id)
   end
 
   @doc """
@@ -118,6 +133,8 @@ defmodule Perfetto do
     * `:debug` - debug annotations as a map or keyword list (see "Debug Annotations" below)
   """
   def begin_slice(track_uuid, timestamp, opts \\ []) do
+    {sequence_id, opts} = Keyword.pop(opts, :sequence_id, @default_sequence_id)
+
     event =
       %{type: :TYPE_SLICE_BEGIN, track_uuid: track_uuid}
       |> put_event_name(opts)
@@ -127,7 +144,7 @@ defmodule Perfetto do
       |> put_callstack(opts)
       |> put_debug_annotations(opts)
 
-    packet(%{timestamp: timestamp, data: {:track_event, event}})
+    packet(%{timestamp: timestamp, data: {:track_event, event}}, sequence_id)
   end
 
   @doc """
@@ -143,6 +160,8 @@ defmodule Perfetto do
     * `:debug` - debug annotations as a map or keyword list (see "Debug Annotations" below)
   """
   def end_slice(track_uuid, timestamp, opts \\ []) do
+    {sequence_id, opts} = Keyword.pop(opts, :sequence_id, @default_sequence_id)
+
     event =
       %{type: :TYPE_SLICE_END, track_uuid: track_uuid}
       |> put_counters(opts)
@@ -151,7 +170,7 @@ defmodule Perfetto do
       |> put_callstack(opts)
       |> put_debug_annotations(opts)
 
-    packet(%{timestamp: timestamp, data: {:track_event, event}})
+    packet(%{timestamp: timestamp, data: {:track_event, event}}, sequence_id)
   end
 
   @doc """
@@ -165,41 +184,53 @@ defmodule Perfetto do
     * `:debug` - debug annotations as a map or keyword list (see "Debug Annotations" below)
   """
   def instant(track_uuid, timestamp, opts \\ []) do
+    {sequence_id, opts} = Keyword.pop(opts, :sequence_id, @default_sequence_id)
+
     event =
       %{type: :TYPE_INSTANT, track_uuid: track_uuid}
       |> put_event_name(opts)
       |> put_callstack(opts)
       |> put_debug_annotations(opts)
 
-    packet(%{timestamp: timestamp, data: {:track_event, event}})
+    packet(%{timestamp: timestamp, data: {:track_event, event}}, sequence_id)
   end
 
   @doc """
   Creates a TracePacket with a TYPE_COUNTER TrackEvent.
+
+  ## Options
+
+    * `:sequence_id` - trusted packet sequence ID (default: `1`)
   """
-  def counter(track_uuid, timestamp, value) when is_integer(value) do
+  def counter(track_uuid, timestamp, value, opts \\ [])
+
+  def counter(track_uuid, timestamp, value, opts) when is_integer(value) do
+    sequence_id = Keyword.get(opts, :sequence_id, @default_sequence_id)
+
     event = %{
       type: :TYPE_COUNTER,
       track_uuid: track_uuid,
       counter_value_field: {:counter_value, value}
     }
 
-    packet(%{timestamp: timestamp, data: {:track_event, event}})
+    packet(%{timestamp: timestamp, data: {:track_event, event}}, sequence_id)
   end
 
-  def counter(track_uuid, timestamp, value) when is_float(value) do
+  def counter(track_uuid, timestamp, value, opts) when is_float(value) do
+    sequence_id = Keyword.get(opts, :sequence_id, @default_sequence_id)
+
     event = %{
       type: :TYPE_COUNTER,
       track_uuid: track_uuid,
       counter_value_field: {:double_counter_value, value}
     }
 
-    packet(%{timestamp: timestamp, data: {:track_event, event}})
+    packet(%{timestamp: timestamp, data: {:track_event, event}}, sequence_id)
   end
 
   # Wraps fields into a TracePacket with the sequence ID set.
-  defp packet(fields) do
-    Map.put(fields, :optional_trusted_packet_sequence_id, {:trusted_packet_sequence_id, @writer_seq_id})
+  defp packet(fields, sequence_id) do
+    Map.put(fields, :optional_trusted_packet_sequence_id, {:trusted_packet_sequence_id, sequence_id})
   end
 
   defp put_opt(map, key, opts) do

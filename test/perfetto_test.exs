@@ -448,6 +448,95 @@ defmodule PerfettoTest do
     assert {:uint_value, 1024} = annotation.value
   end
 
+  test "custom sequence_id on begin_slice and end_slice" do
+    packets = [
+      Perfetto.describe_slice_track(1, "track"),
+      Perfetto.begin_slice(1, 1000, name: "work", sequence_id: 42),
+      Perfetto.end_slice(1, 2000, sequence_id: 42)
+    ]
+
+    assert {:ok, iodata} = Perfetto.encode(packets)
+    bin = IO.iodata_to_binary(iodata)
+    assert {:ok, decoded} = Perfetto.decode(bin)
+
+    [desc, begin_pkt, end_pkt] = decoded.packet
+    assert {:trusted_packet_sequence_id, 1} = desc.optional_trusted_packet_sequence_id
+    assert {:trusted_packet_sequence_id, 42} = begin_pkt.optional_trusted_packet_sequence_id
+    assert {:trusted_packet_sequence_id, 42} = end_pkt.optional_trusted_packet_sequence_id
+  end
+
+  test "custom sequence_id on describe_slice_track and describe_counter_track" do
+    packets = [
+      Perfetto.describe_slice_track(1, "track", sequence_id: 10),
+      Perfetto.describe_counter_track(2, "mem", sequence_id: 20, unit: :size_bytes)
+    ]
+
+    assert {:ok, iodata} = Perfetto.encode(packets)
+    bin = IO.iodata_to_binary(iodata)
+    assert {:ok, decoded} = Perfetto.decode(bin)
+
+    [desc1, desc2] = decoded.packet
+    assert {:trusted_packet_sequence_id, 10} = desc1.optional_trusted_packet_sequence_id
+    assert {:trusted_packet_sequence_id, 20} = desc2.optional_trusted_packet_sequence_id
+  end
+
+  test "custom sequence_id on counter" do
+    packets = [
+      Perfetto.counter(1, 1000, 42, sequence_id: 99),
+      Perfetto.counter(1, 2000, 3.14, sequence_id: 99)
+    ]
+
+    assert {:ok, iodata} = Perfetto.encode(packets)
+    bin = IO.iodata_to_binary(iodata)
+    assert {:ok, decoded} = Perfetto.decode(bin)
+
+    [int_pkt, float_pkt] = decoded.packet
+    assert {:trusted_packet_sequence_id, 99} = int_pkt.optional_trusted_packet_sequence_id
+    assert {:trusted_packet_sequence_id, 99} = float_pkt.optional_trusted_packet_sequence_id
+  end
+
+  test "custom sequence_id on instant" do
+    packets = [
+      Perfetto.instant(1, 1000, name: "event", sequence_id: 7)
+    ]
+
+    assert {:ok, iodata} = Perfetto.encode(packets)
+    bin = IO.iodata_to_binary(iodata)
+    assert {:ok, decoded} = Perfetto.decode(bin)
+
+    [pkt] = decoded.packet
+    assert {:trusted_packet_sequence_id, 7} = pkt.optional_trusted_packet_sequence_id
+  end
+
+  test "default sequence_id is 1" do
+    packets = [
+      Perfetto.begin_slice(1, 1000, name: "work"),
+      Perfetto.end_slice(1, 2000),
+      Perfetto.counter(1, 3000, 42),
+      Perfetto.describe_slice_track(1, "track")
+    ]
+
+    assert {:ok, iodata} = Perfetto.encode(packets)
+    bin = IO.iodata_to_binary(iodata)
+    assert {:ok, decoded} = Perfetto.decode(bin)
+
+    for pkt <- decoded.packet do
+      assert {:trusted_packet_sequence_id, 1} = pkt.optional_trusted_packet_sequence_id
+    end
+  end
+
+  test "Interner.to_packet/2 with custom sequence_id" do
+    interner = Perfetto.Interner.new()
+    frames = [%{function_name: "Foo.bar/0"}]
+    {_cs_iid, interner} = Perfetto.Interner.intern_callstack(interner, frames)
+
+    packet_default = Perfetto.Interner.to_packet(interner)
+    assert {:trusted_packet_sequence_id, 1} = packet_default.optional_trusted_packet_sequence_id
+
+    packet_custom = Perfetto.Interner.to_packet(interner, 55)
+    assert {:trusted_packet_sequence_id, 55} = packet_custom.optional_trusted_packet_sequence_id
+  end
+
   test "nested tracks via parent_uuid" do
     packets = [
       Perfetto.describe_slice_track(1, "root"),

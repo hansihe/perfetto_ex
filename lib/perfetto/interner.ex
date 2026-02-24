@@ -81,8 +81,10 @@ defmodule Perfetto.Interner do
   Emits a `TracePacket` containing all interned data.
 
   Place this packet before any events that reference the interned IIDs.
+  Interned data is scoped to a sequence — pass the same `sequence_id` used
+  for the events that reference these IIDs.
   """
-  def to_packet(%__MODULE__{} = interner) do
+  def to_packet(%__MODULE__{} = interner, sequence_id \\ 1) do
     interned_data = %{
       function_names: to_interned_strings(interner.function_names),
       source_paths: to_interned_strings(interner.source_paths),
@@ -92,7 +94,7 @@ defmodule Perfetto.Interner do
 
     %{
       interned_data: interned_data,
-      optional_trusted_packet_sequence_id: {:trusted_packet_sequence_id, 1}
+      optional_trusted_packet_sequence_id: {:trusted_packet_sequence_id, sequence_id}
     }
   end
 
