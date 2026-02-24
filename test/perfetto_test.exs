@@ -322,6 +322,132 @@ defmodule PerfettoTest do
     refute Map.has_key?(frame, :line_number)
   end
 
+  test "begin_slice with debug annotations" do
+    packets = [
+      Perfetto.describe_slice_track(1, "track"),
+      Perfetto.begin_slice(1, 1000,
+        name: "work",
+        debug: %{
+          "user_id" => 42,
+          "path" => "/api/users",
+          "score" => 3.14,
+          "active" => true,
+          "balance" => -10
+        }
+      ),
+      Perfetto.end_slice(1, 2000)
+    ]
+
+    assert {:ok, iodata} = Perfetto.encode(packets)
+    bin = IO.iodata_to_binary(iodata)
+    assert {:ok, decoded} = Perfetto.decode(bin)
+
+    [_desc, begin_pkt, _end_pkt] = decoded.packet
+    assert {:track_event, event} = begin_pkt.data
+    annotations = event.debug_annotations
+
+    by_name = Map.new(annotations, fn a -> {elem(a.name_field, 1), a} end)
+
+    assert %{value: {:uint_value, 42}} = by_name["user_id"]
+    assert %{value: {:string_value, "/api/users"}} = by_name["path"]
+    assert %{value: {:double_value, 3.14}} = by_name["score"]
+    assert %{value: {:bool_value, true}} = by_name["active"]
+    assert %{value: {:int_value, -10}} = by_name["balance"]
+  end
+
+  test "debug annotations with nested map and array" do
+    packets = [
+      Perfetto.describe_slice_track(1, "track"),
+      Perfetto.begin_slice(1, 1000,
+        name: "work",
+        debug: %{
+          "tags" => ["important", "v2"],
+          "metadata" => %{"source" => "gateway", "priority" => 1}
+        }
+      ),
+      Perfetto.end_slice(1, 2000)
+    ]
+
+    assert {:ok, iodata} = Perfetto.encode(packets)
+    bin = IO.iodata_to_binary(iodata)
+    assert {:ok, decoded} = Perfetto.decode(bin)
+
+    [_desc, begin_pkt, _end_pkt] = decoded.packet
+    assert {:track_event, event} = begin_pkt.data
+    annotations = event.debug_annotations
+
+    by_name = Map.new(annotations, fn a -> {elem(a.name_field, 1), a} end)
+
+    # Array values
+    tags = by_name["tags"]
+    assert [%{value: {:string_value, "important"}}, %{value: {:string_value, "v2"}}] = tags.array_values
+
+    # Nested dict
+    meta = by_name["metadata"]
+    meta_by_name = Map.new(meta.dict_entries, fn a -> {elem(a.name_field, 1), a} end)
+    assert %{value: {:string_value, "gateway"}} = meta_by_name["source"]
+    assert %{value: {:uint_value, 1}} = meta_by_name["priority"]
+  end
+
+  test "debug annotations with keyword list" do
+    packets = [
+      Perfetto.describe_slice_track(1, "track"),
+      Perfetto.begin_slice(1, 1000,
+        name: "work",
+        debug: [user_id: 42, status: :ok]
+      ),
+      Perfetto.end_slice(1, 2000)
+    ]
+
+    assert {:ok, iodata} = Perfetto.encode(packets)
+    bin = IO.iodata_to_binary(iodata)
+    assert {:ok, decoded} = Perfetto.decode(bin)
+
+    [_desc, begin_pkt, _end_pkt] = decoded.packet
+    assert {:track_event, event} = begin_pkt.data
+    annotations = event.debug_annotations
+
+    by_name = Map.new(annotations, fn a -> {elem(a.name_field, 1), a} end)
+
+    assert %{value: {:uint_value, 42}} = by_name["user_id"]
+    assert %{value: {:string_value, "ok"}} = by_name["status"]
+  end
+
+  test "debug annotations on instant event" do
+    packets = [
+      Perfetto.describe_slice_track(1, "track"),
+      Perfetto.instant(1, 1000, name: "checkpoint", debug: %{"count" => 5})
+    ]
+
+    assert {:ok, iodata} = Perfetto.encode(packets)
+    bin = IO.iodata_to_binary(iodata)
+    assert {:ok, decoded} = Perfetto.decode(bin)
+
+    [_desc, pkt] = decoded.packet
+    assert {:track_event, event} = pkt.data
+    [annotation] = event.debug_annotations
+    assert {:name, "count"} = annotation.name_field
+    assert {:uint_value, 5} = annotation.value
+  end
+
+  test "debug annotations on end_slice" do
+    packets = [
+      Perfetto.describe_slice_track(1, "track"),
+      Perfetto.begin_slice(1, 1000, name: "work"),
+      Perfetto.end_slice(1, 2000, debug: %{"bytes_written" => 1024})
+    ]
+
+    assert {:ok, iodata} = Perfetto.encode(packets)
+    bin = IO.iodata_to_binary(iodata)
+    assert {:ok, decoded} = Perfetto.decode(bin)
+
+    [_desc, _begin_pkt, end_pkt] = decoded.packet
+    assert {:track_event, event} = end_pkt.data
+    [annotation] = event.debug_annotations
+    assert {:name, "bytes_written"} = annotation.name_field
+    assert {:uint_value, 1024} = annotation.value
+  end
+
   test "nested tracks via parent_uuid" do
     packets = [
       Perfetto.describe_slice_track(1, "root"),

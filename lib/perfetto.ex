@@ -16,6 +16,22 @@ defmodule Perfetto do
       ]
 
       {:ok, iodata} = Perfetto.encode(packets)
+
+  ## Debug Annotations
+
+  Events accept a `:debug` option with arbitrary key-value data that will
+  appear in the Perfetto UI as debug annotations. Values can be strings,
+  integers, floats, booleans, atoms, nested maps/keyword lists, or lists:
+
+      Perfetto.begin_slice(1, 1000,
+        name: "request",
+        debug: %{
+          "user_id" => 123,
+          "path" => "/api/users",
+          "tags" => ["important", "v2"],
+          "metadata" => %{"source" => "gateway"}
+        }
+      )
   """
 
   @perfetto_schema (
@@ -99,6 +115,7 @@ defmodule Perfetto do
     * `:terminating_flow_ids` - list of flow IDs that terminate at this slice
     * `:callstack` - list of frame maps for inline callstack (see `Perfetto.Stacktrace`)
     * `:callstack_iid` - interned callstack ID (see `Perfetto.Interner`)
+    * `:debug` - debug annotations as a map or keyword list (see "Debug Annotations" below)
   """
   def begin_slice(track_uuid, timestamp, opts \\ []) do
     event =
@@ -108,6 +125,7 @@ defmodule Perfetto do
       |> put_flow_ids(opts)
       |> put_terminating_flow_ids(opts)
       |> put_callstack(opts)
+      |> put_debug_annotations(opts)
 
     packet(%{timestamp: timestamp, data: {:track_event, event}})
   end
@@ -122,6 +140,7 @@ defmodule Perfetto do
     * `:terminating_flow_ids` - list of flow IDs that terminate at this slice
     * `:callstack` - list of frame maps for inline callstack (see `Perfetto.Stacktrace`)
     * `:callstack_iid` - interned callstack ID (see `Perfetto.Interner`)
+    * `:debug` - debug annotations as a map or keyword list (see "Debug Annotations" below)
   """
   def end_slice(track_uuid, timestamp, opts \\ []) do
     event =
@@ -130,6 +149,7 @@ defmodule Perfetto do
       |> put_flow_ids(opts)
       |> put_terminating_flow_ids(opts)
       |> put_callstack(opts)
+      |> put_debug_annotations(opts)
 
     packet(%{timestamp: timestamp, data: {:track_event, event}})
   end
@@ -142,12 +162,14 @@ defmodule Perfetto do
     * `:name` - name of the instant event
     * `:callstack` - list of frame maps for inline callstack (see `Perfetto.Stacktrace`)
     * `:callstack_iid` - interned callstack ID (see `Perfetto.Interner`)
+    * `:debug` - debug annotations as a map or keyword list (see "Debug Annotations" below)
   """
   def instant(track_uuid, timestamp, opts \\ []) do
     event =
       %{type: :TYPE_INSTANT, track_uuid: track_uuid}
       |> put_event_name(opts)
       |> put_callstack(opts)
+      |> put_debug_annotations(opts)
 
     packet(%{timestamp: timestamp, data: {:track_event, event}})
   end
@@ -227,6 +249,89 @@ defmodule Perfetto do
       {nil, nil} -> event
       {frames, nil} when is_list(frames) -> Map.put(event, :callstack_field, {:callstack, %{frames: frames}})
       {nil, iid} when is_integer(iid) -> Map.put(event, :callstack_field, {:callstack_iid, iid})
+    end
+  end
+
+  defp put_debug_annotations(event, opts) do
+    case Keyword.get(opts, :debug) do
+      nil -> event
+      annotations -> Map.put(event, :debug_annotations, build_debug_annotations(annotations))
+    end
+  end
+
+  defp build_debug_annotations(entries) when is_map(entries) do
+    Enum.map(entries, fn {k, v} -> debug_annotation(to_string(k), v) end)
+  end
+
+  defp build_debug_annotations(entries) when is_list(entries) do
+    if Keyword.keyword?(entries) do
+      Enum.map(entries, fn {k, v} -> debug_annotation(Atom.to_string(k), v) end)
+    else
+      Enum.map(entries, fn {k, v} -> debug_annotation(to_string(k), v) end)
+    end
+  end
+
+  defp debug_annotation(name, value) when is_boolean(value) do
+    %{name_field: {:name, name}, value: {:bool_value, value}}
+  end
+
+  defp debug_annotation(name, value) when is_integer(value) and value >= 0 do
+    %{name_field: {:name, name}, value: {:uint_value, value}}
+  end
+
+  defp debug_annotation(name, value) when is_integer(value) do
+    %{name_field: {:name, name}, value: {:int_value, value}}
+  end
+
+  defp debug_annotation(name, value) when is_float(value) do
+    %{name_field: {:name, name}, value: {:double_value, value}}
+  end
+
+  defp debug_annotation(name, value) when is_binary(value) do
+    %{name_field: {:name, name}, value: {:string_value, value}}
+  end
+
+  defp debug_annotation(name, value) when is_atom(value) do
+    %{name_field: {:name, name}, value: {:string_value, Atom.to_string(value)}}
+  end
+
+  defp debug_annotation(name, value) when is_map(value) do
+    %{
+      name_field: {:name, name},
+      dict_entries: build_debug_annotations(value)
+    }
+  end
+
+  defp debug_annotation(name, value) when is_list(value) do
+    if Keyword.keyword?(value) and value != [] do
+      %{
+        name_field: {:name, name},
+        dict_entries: build_debug_annotations(value)
+      }
+    else
+      %{
+        name_field: {:name, name},
+        array_values: Enum.map(value, &debug_annotation_value/1)
+      }
+    end
+  end
+
+  defp debug_annotation_value(value) when is_boolean(value), do: %{value: {:bool_value, value}}
+  defp debug_annotation_value(value) when is_integer(value) and value >= 0, do: %{value: {:uint_value, value}}
+  defp debug_annotation_value(value) when is_integer(value), do: %{value: {:int_value, value}}
+  defp debug_annotation_value(value) when is_float(value), do: %{value: {:double_value, value}}
+  defp debug_annotation_value(value) when is_binary(value), do: %{value: {:string_value, value}}
+  defp debug_annotation_value(value) when is_atom(value), do: %{value: {:string_value, Atom.to_string(value)}}
+
+  defp debug_annotation_value(value) when is_map(value) do
+    %{dict_entries: build_debug_annotations(value)}
+  end
+
+  defp debug_annotation_value(value) when is_list(value) do
+    if Keyword.keyword?(value) and value != [] do
+      %{dict_entries: build_debug_annotations(value)}
+    else
+      %{array_values: Enum.map(value, &debug_annotation_value/1)}
     end
   end
 end
