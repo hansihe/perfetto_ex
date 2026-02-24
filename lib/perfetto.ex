@@ -97,6 +97,8 @@ defmodule Perfetto do
     * `:counters` - list of `{counter_track_uuid, value}` tuples for extra counter snapshots
     * `:flow_ids` - list of flow IDs
     * `:terminating_flow_ids` - list of flow IDs that terminate at this slice
+    * `:callstack` - list of frame maps for inline callstack (see `Perfetto.Stacktrace`)
+    * `:callstack_iid` - interned callstack ID (see `Perfetto.Interner`)
   """
   def begin_slice(track_uuid, timestamp, opts \\ []) do
     event =
@@ -105,6 +107,7 @@ defmodule Perfetto do
       |> put_counters(opts)
       |> put_flow_ids(opts)
       |> put_terminating_flow_ids(opts)
+      |> put_callstack(opts)
 
     packet(%{timestamp: timestamp, data: {:track_event, event}})
   end
@@ -117,6 +120,8 @@ defmodule Perfetto do
     * `:counters` - list of `{counter_track_uuid, value}` tuples for extra counter snapshots
     * `:flow_ids` - list of flow IDs
     * `:terminating_flow_ids` - list of flow IDs that terminate at this slice
+    * `:callstack` - list of frame maps for inline callstack (see `Perfetto.Stacktrace`)
+    * `:callstack_iid` - interned callstack ID (see `Perfetto.Interner`)
   """
   def end_slice(track_uuid, timestamp, opts \\ []) do
     event =
@@ -124,6 +129,7 @@ defmodule Perfetto do
       |> put_counters(opts)
       |> put_flow_ids(opts)
       |> put_terminating_flow_ids(opts)
+      |> put_callstack(opts)
 
     packet(%{timestamp: timestamp, data: {:track_event, event}})
   end
@@ -134,11 +140,14 @@ defmodule Perfetto do
   ## Options
 
     * `:name` - name of the instant event
+    * `:callstack` - list of frame maps for inline callstack (see `Perfetto.Stacktrace`)
+    * `:callstack_iid` - interned callstack ID (see `Perfetto.Interner`)
   """
   def instant(track_uuid, timestamp, opts \\ []) do
     event =
       %{type: :TYPE_INSTANT, track_uuid: track_uuid}
       |> put_event_name(opts)
+      |> put_callstack(opts)
 
     packet(%{timestamp: timestamp, data: {:track_event, event}})
   end
@@ -210,6 +219,14 @@ defmodule Perfetto do
     case Keyword.get(opts, :terminating_flow_ids) do
       nil -> event
       ids -> Map.put(event, :terminating_flow_ids, ids)
+    end
+  end
+
+  defp put_callstack(event, opts) do
+    case {Keyword.get(opts, :callstack), Keyword.get(opts, :callstack_iid)} do
+      {nil, nil} -> event
+      {frames, nil} when is_list(frames) -> Map.put(event, :callstack_field, {:callstack, %{frames: frames}})
+      {nil, iid} when is_integer(iid) -> Map.put(event, :callstack_field, {:callstack_iid, iid})
     end
   end
 end
