@@ -36,6 +36,7 @@ defmodule Perfetto.ExUnitFormatter do
   @suite_track_uuid 1000
   @module_track_uuid_start 2000
   @trace_fallback_uuid 999
+  @proc_debug_track_uuid 998
 
   @impl true
   def init(_opts) do
@@ -52,7 +53,10 @@ defmodule Perfetto.ExUnitFormatter do
        pending_tests: %{},
        trace_config: trace_config,
        call_stacks: %{},
-       completed_traces: []
+       completed_traces: [],
+       spawn_tree: %{},
+       proc_events: [],
+       pid_to_module: %{}
      }}
   end
 
@@ -71,7 +75,10 @@ defmodule Perfetto.ExUnitFormatter do
         next_uuid: @module_track_uuid_start,
         pending_tests: %{},
         call_stacks: %{},
-        completed_traces: []
+        completed_traces: [],
+        spawn_tree: %{},
+        proc_events: [],
+        pid_to_module: %{}
     }
 
     state = setup_tracing(state)
@@ -172,6 +179,17 @@ defmodule Perfetto.ExUnitFormatter do
     end
   end
 
+  def handle_info({:trace_ts, parent_pid, :spawn, child_pid, mfa, ts}, state) do
+    spawn_tree = Map.put(state.spawn_tree, child_pid, parent_pid)
+    event = %{type: :spawn, pid: parent_pid, info: {child_pid, mfa}, ts: convert_ts(ts)}
+    {:noreply, %{state | spawn_tree: spawn_tree, proc_events: [event | state.proc_events]}}
+  end
+
+  def handle_info({:trace_ts, pid, :exit, reason, ts}, state) do
+    event = %{type: :exit, pid: pid, info: reason, ts: convert_ts(ts)}
+    {:noreply, %{state | proc_events: [event | state.proc_events]}}
+  end
+
   def handle_info(_msg, state) do
     {:noreply, state}
   end
@@ -190,7 +208,13 @@ defmodule Perfetto.ExUnitFormatter do
         )
       end
 
-      :erlang.trace(:all, true, [:call, :monotonic_timestamp, :set_on_spawn, {:tracer, self()}])
+      :erlang.trace(:all, true, [
+        :call,
+        :procs,
+        :monotonic_timestamp,
+        :set_on_spawn,
+        {:tracer, self()}
+      ])
       state
     rescue
       e ->
@@ -203,7 +227,7 @@ defmodule Perfetto.ExUnitFormatter do
 
   defp teardown_tracing(%{trace_config: trace_config}) do
     try do
-      :erlang.trace(:all, false, [:call])
+      :erlang.trace(:all, false, [:call, :procs])
 
       for {m, f, a} <- trace_config do
         :erlang.trace_pattern({m, f, a}, false, [])
@@ -329,7 +353,9 @@ defmodule Perfetto.ExUnitFormatter do
       Perfetto.end_slice(@suite_track_uuid, state.end_ts + offset)
     ]
 
-    suite_packets ++ module_packets ++ test_packets ++ trace_packets
+    proc_packets = generate_proc_debug_packets(state, offset)
+
+    suite_packets ++ module_packets ++ test_packets ++ trace_packets ++ proc_packets
   end
 
   defp generate_trace_packets(%{completed_traces: []}, _offset), do: []
@@ -337,16 +363,28 @@ defmodule Perfetto.ExUnitFormatter do
   defp generate_trace_packets(state, offset) do
     module_names = Map.keys(state.modules)
 
-    {matched, unmatched} =
-      state.completed_traces
-      |> Enum.sort_by(& &1.start_ts)
-      |> Enum.split_with(fn trace ->
-        find_test_module(trace.stacktrace, module_names) != nil
+    sorted_traces = Enum.sort_by(state.completed_traces, & &1.start_ts)
+
+    {matched, unmatched, _cache} =
+      Enum.reduce(sorted_traces, {[], [], state.pid_to_module}, fn trace,
+                                                                    {matched_acc, unmatched_acc,
+                                                                     pid_cache} ->
+        case resolve_module(trace, module_names, pid_cache, state.spawn_tree) do
+          {module_name, kind, new_cache} ->
+            {[{trace, module_name, kind} | matched_acc], unmatched_acc, new_cache}
+
+          nil ->
+            {matched_acc, [trace | unmatched_acc], pid_cache}
+        end
       end)
 
-    matched_packets =
-      Enum.flat_map(matched, fn trace ->
-        module_name = find_test_module(trace.stacktrace, module_names)
+    matched_traces = Enum.reverse(matched)
+
+    # Direct traces go on the module track
+    direct_packets =
+      matched_traces
+      |> Enum.filter(fn {_trace, _mod, kind} -> kind == :direct end)
+      |> Enum.flat_map(fn {trace, module_name, _kind} ->
         module_info = Map.fetch!(state.modules, module_name)
         name = format_mfa(trace.mfa)
         frames = Perfetto.Stacktrace.from_otp(trace.stacktrace)
@@ -360,6 +398,45 @@ defmodule Perfetto.ExUnitFormatter do
         ]
       end)
 
+    # Spawned traces get per-PID tracks under the module track
+    spawned_packets =
+      matched_traces
+      |> Enum.filter(fn {_trace, _mod, kind} -> kind == :spawned end)
+      |> Enum.group_by(fn {trace, module_name, _kind} -> {module_name, trace.pid} end)
+      |> Enum.sort_by(fn {_key, [{trace, _, _} | _]} -> trace.start_ts end)
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {{{module_name, pid}, traces}, idx} ->
+        module_info = Map.fetch!(state.modules, module_name)
+        track_uuid = @module_track_uuid_start + 100_000 + idx
+        [{first_trace, _, _} | _] = traces
+
+        track_desc =
+          Perfetto.describe_slice_track(track_uuid, inspect(pid),
+            parent_uuid: module_info.uuid
+          )
+
+        spawn_instant =
+          Perfetto.instant(track_uuid, first_trace.start_ts + offset, name: "spawned")
+
+        spans =
+          Enum.flat_map(traces, fn {trace, _mod, _kind} ->
+            name = format_mfa(trace.mfa)
+            frames = Perfetto.Stacktrace.from_otp(trace.stacktrace)
+
+            [
+              Perfetto.begin_slice(track_uuid, trace.start_ts + offset,
+                name: name,
+                callstack: frames
+              ),
+              Perfetto.end_slice(track_uuid, trace.end_ts + offset)
+            ]
+          end)
+
+        [track_desc, spawn_instant | spans]
+      end)
+
+    matched_packets = direct_packets ++ spawned_packets
+
     unmatched_packets =
       case unmatched do
         [] ->
@@ -372,7 +449,9 @@ defmodule Perfetto.ExUnitFormatter do
             )
 
           spans =
-            Enum.flat_map(traces, fn trace ->
+            traces
+            |> Enum.reverse()
+            |> Enum.flat_map(fn trace ->
               name = format_mfa(trace.mfa)
               frames = Perfetto.Stacktrace.from_otp(trace.stacktrace)
 
@@ -389,6 +468,83 @@ defmodule Perfetto.ExUnitFormatter do
       end
 
     matched_packets ++ unmatched_packets
+  end
+
+  defp generate_proc_debug_packets(%{proc_events: []}, _offset), do: []
+
+  defp generate_proc_debug_packets(state, offset) do
+    track_desc =
+      Perfetto.describe_slice_track(@proc_debug_track_uuid, "Process Events (debug)")
+
+    events =
+      state.proc_events
+      |> Enum.reverse()
+      |> Enum.map(fn
+        %{type: :spawn, pid: parent, info: {child, mfa}, ts: ts} ->
+          name = "spawn #{inspect(child)} (#{format_spawn_mfa(mfa)}) from #{inspect(parent)}"
+          Perfetto.instant(@proc_debug_track_uuid, ts + offset, name: name)
+
+        %{type: :exit, pid: pid, info: reason, ts: ts} ->
+          name = "exit #{inspect(pid)} reason=#{format_exit_reason(reason)}"
+          Perfetto.instant(@proc_debug_track_uuid, ts + offset, name: name)
+      end)
+
+    [track_desc | events]
+  end
+
+  defp format_spawn_mfa({m, f, a}) when is_list(a), do: format_mfa({m, f, length(a)})
+  defp format_spawn_mfa({m, f, a}) when is_integer(a), do: format_mfa({m, f, a})
+  defp format_spawn_mfa(other), do: inspect(other)
+
+  defp format_exit_reason(:normal), do: "normal"
+  defp format_exit_reason(:shutdown), do: "shutdown"
+  defp format_exit_reason({:shutdown, _}), do: "shutdown"
+  defp format_exit_reason(reason), do: inspect(reason, limit: 3)
+
+  defp resolve_module(trace, module_names, pid_cache, spawn_tree) do
+    # Strategy 1: stacktrace match
+    case find_test_module(trace.stacktrace, module_names) do
+      nil ->
+        # Strategy 2: PID cache lookup
+        case Map.get(pid_cache, trace.pid) do
+          nil ->
+            # Strategy 3: walk spawn tree
+            case find_ancestor_module(trace.pid, spawn_tree, pid_cache) do
+              nil -> nil
+              module_name -> {module_name, :spawned, Map.put(pid_cache, trace.pid, {module_name, :spawned})}
+            end
+
+          {module_name, kind} ->
+            {module_name, kind, pid_cache}
+        end
+
+      module_name ->
+        {module_name, :direct, Map.put(pid_cache, trace.pid, {module_name, :direct})}
+    end
+  end
+
+  defp find_ancestor_module(pid, spawn_tree, pid_cache) do
+    find_ancestor_module(pid, spawn_tree, pid_cache, MapSet.new())
+  end
+
+  defp find_ancestor_module(pid, spawn_tree, pid_cache, visited) do
+    if MapSet.member?(visited, pid) do
+      nil
+    else
+      case Map.get(spawn_tree, pid) do
+        nil ->
+          nil
+
+        parent_pid ->
+          case Map.get(pid_cache, parent_pid) do
+            nil ->
+              find_ancestor_module(parent_pid, spawn_tree, pid_cache, MapSet.put(visited, pid))
+
+            {module_name, _kind} ->
+              module_name
+          end
+      end
+    end
   end
 
   defp find_test_module(stacktrace, module_names) do
@@ -425,6 +581,7 @@ defmodule Perfetto.ExUnitFormatter do
   end
 
   defp now, do: System.monotonic_time(:nanosecond)
+  defp convert_ts(ts), do: System.convert_time_unit(ts, :native, :nanosecond)
 
   defp project_name do
     case Mix.Project.get() do
