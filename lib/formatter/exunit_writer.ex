@@ -71,8 +71,12 @@ defmodule Perfetto.ExUnitFormatter.Writer do
       # Span model
       open_spans: %{},
       completed_spans: [],
-      pid_to_module: %{},
       module_uuids: %{},
+      # Process identity — single source of truth for pid classification
+      # %{pid => %{role: :module | :test | :spawned, module: atom | nil, test_key: {mod, name} | nil}}
+      process_info: %{},
+      # Reverse index: test_key => pid (for flush_module_packets lookup)
+      test_to_pid: %{},
       # User trace call stacks
       call_stacks: %{},
       completed_traces: [],
@@ -80,13 +84,15 @@ defmodule Perfetto.ExUnitFormatter.Writer do
       spawn_tree: %{},
       proc_spans: %{},
       spawn_events: [],
-      pid_to_test: %{},
-      test_to_pid: %{},
       next_spawned_uuid: @module_track_uuid_start + 100_000,
       next_flow_id: 1
     }
 
-    state = setup_tracing(state)
+    state =
+      if Keyword.get(opts, :start_tracing, true),
+        do: setup_tracing(state),
+        else: state
+
     {:ok, state}
   end
 
@@ -105,9 +111,8 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         module_name = message
         start_ts = native_to_ns(ts)
 
+        state = register_process(state, pid, %{role: :module, module: module_name})
         {uuid, state} = ensure_module_uuid(state, module_name)
-
-        pid_to_module = Map.put(state.pid_to_module, pid, {module_name, :direct})
 
         span = %{
           type: :module,
@@ -120,7 +125,7 @@ defmodule Perfetto.ExUnitFormatter.Writer do
 
         open_spans = Map.put(state.open_spans, {pid, :module}, span)
 
-        {:noreply, %{state | open_spans: open_spans, pid_to_module: pid_to_module}}
+        {:noreply, %{state | open_spans: open_spans}}
 
       :test_body ->
         start_ts = native_to_ns(ts)
@@ -129,21 +134,18 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         # Extract module and name from the test struct
         test_module = Map.get(test_struct, :module)
         test_name = Map.get(test_struct, :name)
-        key = {test_module, test_name}
+        test_key = {test_module, test_name}
 
-        pid_to_test = Map.put(state.pid_to_test, pid, key)
-        test_to_pid = Map.put(state.test_to_pid, key, pid)
-
-        # Associate pid with module if not already
-        pid_to_module =
-          if Map.has_key?(state.pid_to_module, pid) do
-            state.pid_to_module
-          else
-            Map.put(state.pid_to_module, pid, {test_module, :direct})
-          end
+        # Authoritative: this pid IS a test process for this module/test
+        state =
+          register_process(state, pid, %{
+            role: :test,
+            module: test_module,
+            test_key: test_key
+          })
 
         # Find the module UUID for this test's module
-        {uuid, state} = ensure_module_uuid(%{state | pid_to_module: pid_to_module}, test_module)
+        {uuid, state} = ensure_module_uuid(state, test_module)
 
         name = test_name |> Atom.to_string() |> String.replace_prefix("test ", "")
 
@@ -158,14 +160,7 @@ defmodule Perfetto.ExUnitFormatter.Writer do
 
         open_spans = Map.put(state.open_spans, {pid, :test_body}, span)
 
-        {:noreply,
-         %{
-           state
-           | open_spans: open_spans,
-             pid_to_test: pid_to_test,
-             test_to_pid: test_to_pid,
-             pid_to_module: pid_to_module
-         }}
+        {:noreply, %{state | open_spans: open_spans}}
 
       nil ->
         # User trace call with message (stacktrace)
@@ -200,34 +195,13 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         open_spans = Map.put(state.open_spans, {pid, :suite}, span)
         {:noreply, %{state | open_spans: open_spans}}
 
-      :setup_all ->
-        start_ts = native_to_ns(ts)
-        module_name = module_name_for_pid(state.pid_to_module, pid)
-
-        {uuid, state} =
-          if module_name do
-            ensure_module_uuid(state, module_name)
-          else
-            {nil, state}
-          end
-
-        label = "setup_all"
-
-        span = %{
-          type: :setup_all,
-          pid: pid,
-          start_ts: start_ts,
-          end_ts: nil,
-          label: label,
-          track_uuid: uuid
-        }
-
-        open_spans = Map.put(state.open_spans, {pid, :setup_all}, span)
-        {:noreply, %{state | open_spans: open_spans}}
-
       :test_setup ->
         start_ts = native_to_ns(ts)
-        module_name = module_name_for_pid(state.pid_to_module, pid)
+
+        # Authoritative: this pid IS a test process (we may not know which test yet)
+        state = register_process(state, pid, %{role: :test})
+
+        module_name = module_name_for_pid(state.process_info, pid)
 
         {uuid, state} =
           if module_name do
@@ -299,14 +273,19 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         spawn_mfa: mfa
       })
 
-    # Propagate module association from parent to child
-    pid_to_module =
-      case Map.get(state.pid_to_module, parent_pid) do
-        nil ->
-          state.pid_to_module
+    # Propagate module association from parent to child.
+    # Role is :spawned (informational) — will be upgraded to :test or :module
+    # if an authoritative trace call arrives for this pid.
+    parent_module = module_name_for_pid(state.process_info, parent_pid)
 
-        {module_name, _kind} ->
-          Map.put_new(state.pid_to_module, child_pid, {module_name, :spawned})
+    state =
+      if parent_module do
+        register_process(%{state | spawn_tree: spawn_tree, proc_spans: proc_spans}, child_pid, %{
+          role: :spawned,
+          module: parent_module
+        })
+      else
+        %{state | spawn_tree: spawn_tree, proc_spans: proc_spans}
       end
 
     # Record spawn event for instant + flow rendering
@@ -322,10 +301,7 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     {:noreply,
      %{
        state
-       | spawn_tree: spawn_tree,
-         proc_spans: proc_spans,
-         pid_to_module: pid_to_module,
-         spawn_events: [spawn_event | state.spawn_events],
+       | spawn_events: [spawn_event | state.spawn_events],
          next_flow_id: flow_id + 1
      }}
   end
@@ -433,10 +409,14 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         end
       end
 
-    # Remaining unmatched user traces
+    # Re-flush any late-arriving data (from spawned processes that outlived
+    # their module's flush_module call) back to the correct module tracks.
+    {late_packets, state} = flush_late_module_data(state)
+
+    # Anything still unmatched goes to the fallback track
     unmatched_packets = build_unmatched_packets(state.completed_traces, offset)
 
-    do_write_packets(suite_packets ++ unmatched_packets, state.output_fd)
+    do_write_packets(suite_packets ++ late_packets ++ unmatched_packets, state.output_fd)
     :file.close(state.output_fd)
 
     {:reply, {:ok, state.output_path}, %{state | output_fd: nil, completed_traces: []}}
@@ -485,17 +465,6 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         [{[:_, :"$1", :_, :_, :_], [], [{:exception_trace}, {:message, :"$1"}]}]
       )
 
-      # run_setup_all — arities 2, 4
-      try_trace_pattern(
-        {ExUnit.Runner, :run_setup_all, 2},
-        [{:_, [], [{:exception_trace}]}]
-      )
-
-      try_trace_pattern(
-        {ExUnit.Runner, :run_setup_all, 4},
-        [{:_, [], [{:exception_trace}]}]
-      )
-
       # exec_test_setup/2
       try_trace_pattern(
         {ExUnit.Runner, :exec_test_setup, 2},
@@ -541,7 +510,6 @@ defmodule Perfetto.ExUnitFormatter.Writer do
       for {f, arities} <- [
             run: [2],
             run_module: [2, 3, 4, 5],
-            run_setup_all: [2, 4],
             exec_test_setup: [2],
             exec_test: [2]
           ],
@@ -563,7 +531,7 @@ defmodule Perfetto.ExUnitFormatter.Writer do
 
   defp span_type_for({ExUnit.Runner, :run, _}), do: :suite
   defp span_type_for({ExUnit.Runner, :run_module, _}), do: :module
-  defp span_type_for({ExUnit.Runner, :run_setup_all, _}), do: :setup_all
+
   defp span_type_for({ExUnit.Runner, :exec_test_setup, _}), do: :test_setup
   defp span_type_for({ExUnit.Runner, :exec_test, _}), do: :test_body
   defp span_type_for(_), do: nil
@@ -602,10 +570,42 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     end
   end
 
-  defp module_name_for_pid(pid_to_module, pid) do
-    case Map.get(pid_to_module, pid) do
+  # --- Process identity ---
+
+  # Register or update process identity.  Authoritative roles (:module, :test)
+  # always win over the inferred :spawned role, making arrival order irrelevant.
+  defp register_process(state, pid, attrs) do
+    current = Map.get(state.process_info, pid, %{role: nil, module: nil, test_key: nil})
+
+    merged = %{
+      role: pick_role(current.role, attrs[:role]),
+      module: attrs[:module] || current.module,
+      test_key: attrs[:test_key] || current.test_key
+    }
+
+    new_process_info = Map.put(state.process_info, pid, merged)
+
+    # Maintain test_to_pid reverse index when test_key is set
+    new_test_to_pid =
+      if merged.test_key && merged.test_key != current.test_key do
+        Map.put(state.test_to_pid, merged.test_key, pid)
+      else
+        state.test_to_pid
+      end
+
+    %{state | process_info: new_process_info, test_to_pid: new_test_to_pid}
+  end
+
+  # Authoritative roles (:module, :test) always win over :spawned.
+  defp pick_role(_, role) when role in [:module, :test], do: role
+  defp pick_role(nil, role), do: role
+  defp pick_role(existing, nil), do: existing
+  defp pick_role(existing, _), do: existing
+
+  defp module_name_for_pid(process_info, pid) do
+    case Map.get(process_info, pid) do
       nil -> nil
-      {name, _kind} -> name
+      %{module: name} -> name
     end
   end
 
@@ -668,7 +668,7 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     {module_spans, remaining_spans} =
       Enum.split_with(state.completed_spans, fn span ->
         span.type != :suite and
-          module_for_span(span, state.pid_to_module) == module_name
+          module_for_span(span, state.process_info) == module_name
       end)
 
     # Build span packets (module, setup_all, test_setup, test_body)
@@ -682,7 +682,8 @@ defmodule Perfetto.ExUnitFormatter.Writer do
           case span.type do
             :test_body ->
               # Apply FAIL/SKIP labels from test_states
-              test_key = Map.get(state.pid_to_test, span.pid)
+              proc = Map.get(state.process_info, span.pid)
+              test_key = if proc, do: proc.test_key
               test_state = if test_key, do: Map.get(test_states, test_key)
               format_test_name(span.label, test_state)
 
@@ -707,12 +708,12 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     # Partition user traces for this module
     module_name_set = MapSet.new([module_name])
 
-    {matched, unmatched, pid_cache} =
+    {matched, unmatched, process_info} =
       partition_traces_for_module(
         state.completed_traces,
         module_name,
         module_name_set,
-        state.pid_to_module,
+        state.process_info,
         state.spawn_tree
       )
 
@@ -722,8 +723,8 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     direct_packets = build_direct_trace_packets(matched, modules_map, offset)
 
     # Partition proc_spans for this module
-    {matched_procs, remaining_procs, pid_cache} =
-      partition_procs_for_module(state.proc_spans, module_name, pid_cache, state.spawn_tree)
+    {matched_procs, remaining_procs, process_info} =
+      partition_procs_for_module(state.proc_spans, module_name, process_info, state.spawn_tree)
 
     # Partition spawn events for this module (child belongs to this module)
     matched_proc_pids = Map.keys(matched_procs) |> MapSet.new()
@@ -752,7 +753,7 @@ defmodule Perfetto.ExUnitFormatter.Writer do
       | completed_spans: remaining_spans,
         completed_traces: unmatched,
         proc_spans: remaining_procs,
-        pid_to_module: pid_cache,
+        process_info: process_info,
         spawn_events: remaining_spawn_events,
         next_spawned_uuid: next_spawned_uuid
     }
@@ -760,57 +761,78 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     {all_packets, state}
   end
 
-  defp module_for_span(span, pid_to_module) do
-    module_name_for_pid(pid_to_module, span.pid)
+  # Re-flush remaining traces/procs/spawn_events that can be attributed to
+  # already-known modules.  This handles the case where a spawned process
+  # outlived its module's flush_module call and produced trace events
+  # afterwards.  Because the module association was recorded at spawn time
+  # (in process_info), we can still route these events to the correct
+  # module track.
+  defp flush_late_module_data(state) do
+    modules = Map.keys(state.module_uuids)
+
+    Enum.reduce(modules, {[], state}, fn module_name, {packets_acc, st} ->
+      {packets, st} = flush_module_packets(st, module_name, %{})
+      {packets_acc ++ packets, st}
+    end)
+  end
+
+  defp module_for_span(span, process_info) do
+    module_name_for_pid(process_info, span.pid)
   end
 
   defp partition_traces_for_module(
          completed_traces,
          module_name,
          module_names,
-         pid_cache,
+         process_info,
          spawn_tree
        ) do
-    Enum.reduce(completed_traces, {[], [], pid_cache}, fn trace,
-                                                          {matched_acc, unmatched_acc, cache} ->
-      case resolve_module(trace, module_names, cache, spawn_tree) do
-        {^module_name, kind, new_cache} ->
-          {[{trace, module_name, kind} | matched_acc], unmatched_acc, new_cache}
+    Enum.reduce(completed_traces, {[], [], process_info}, fn trace,
+                                                             {matched_acc, unmatched_acc, pi} ->
+      case resolve_module(trace, module_names, pi, spawn_tree) do
+        {^module_name, role, new_pi} ->
+          {[{trace, module_name, role} | matched_acc], unmatched_acc, new_pi}
 
-        {_other_module, _kind, new_cache} ->
-          {matched_acc, [trace | unmatched_acc], new_cache}
+        {_other_module, _role, new_pi} ->
+          {matched_acc, [trace | unmatched_acc], new_pi}
 
         nil ->
-          {matched_acc, [trace | unmatched_acc], cache}
+          {matched_acc, [trace | unmatched_acc], pi}
       end
     end)
   end
 
-  defp partition_procs_for_module(proc_spans, module_name, pid_cache, spawn_tree) do
-    Enum.reduce(proc_spans, {%{}, %{}, pid_cache}, fn {pid, info},
-                                                      {matched_acc, remaining_acc, cache} ->
-      case Map.get(cache, pid) do
-        {^module_name, :spawned} ->
-          {Map.put(matched_acc, pid, info), remaining_acc, cache}
+  defp partition_procs_for_module(proc_spans, module_name, process_info, spawn_tree) do
+    Enum.reduce(proc_spans, {%{}, %{}, process_info}, fn {pid, info},
+                                                         {matched_acc, remaining_acc, pi} ->
+      case Map.get(pi, pid) do
+        # Only :spawned processes get their own spawned-process tracks.
+        # :module and :test processes already have structural spans on the module track.
+        %{module: ^module_name, role: :spawned} ->
+          {Map.put(matched_acc, pid, info), remaining_acc, pi}
 
-        {^module_name, :direct} ->
-          {matched_acc, remaining_acc, cache}
+        %{module: ^module_name, role: role} when role in [:module, :test] ->
+          {matched_acc, remaining_acc, pi}
 
-        {_other, _kind} ->
-          {matched_acc, Map.put(remaining_acc, pid, info), cache}
+        %{module: _other} ->
+          {matched_acc, Map.put(remaining_acc, pid, info), pi}
 
         nil ->
-          case find_ancestor_module(pid, spawn_tree, cache) do
+          case find_ancestor_module(pid, spawn_tree, pi) do
             ^module_name ->
-              new_cache = Map.put(cache, pid, {module_name, :spawned})
-              {Map.put(matched_acc, pid, info), remaining_acc, new_cache}
+              new_pi =
+                Map.put(pi, pid, %{role: :spawned, module: module_name, test_key: nil})
+
+              {Map.put(matched_acc, pid, info), remaining_acc, new_pi}
 
             nil ->
-              {matched_acc, Map.put(remaining_acc, pid, info), cache}
+              {matched_acc, Map.put(remaining_acc, pid, info), pi}
 
             other_mod ->
-              new_cache = Map.put(cache, pid, {other_mod, :spawned})
-              {matched_acc, Map.put(remaining_acc, pid, info), new_cache}
+              new_pi =
+                Map.put(pi, pid, %{role: :spawned, module: other_mod, test_key: nil})
+
+              {matched_acc, Map.put(remaining_acc, pid, info), new_pi}
           end
       end
     end)
@@ -818,9 +840,9 @@ defmodule Perfetto.ExUnitFormatter.Writer do
 
   defp build_direct_trace_packets(matched_traces, modules, offset) do
     matched_traces
-    |> Enum.filter(fn {_trace, _mod, kind} -> kind == :direct end)
-    |> Enum.sort_by(fn {trace, _mod, _kind} -> trace.start_ts end)
-    |> Enum.flat_map(fn {trace, module_name, _kind} ->
+    |> Enum.filter(fn {_trace, _mod, role} -> role in [:module, :test] end)
+    |> Enum.sort_by(fn {trace, _mod, _role} -> trace.start_ts end)
+    |> Enum.flat_map(fn {trace, module_name, _role} ->
       module_info = Map.fetch!(modules, module_name)
       name = format_mfa(trace.mfa)
       frames = Perfetto.Stacktrace.from_otp(trace.stacktrace)
@@ -847,8 +869,8 @@ defmodule Perfetto.ExUnitFormatter.Writer do
        ) do
     spawned_calls_by_pid =
       matched_traces
-      |> Enum.filter(fn {_trace, _mod, kind} -> kind == :spawned end)
-      |> Enum.group_by(fn {trace, _mod, _} -> trace.pid end)
+      |> Enum.filter(fn {_trace, _mod, role} -> role == :spawned end)
+      |> Enum.group_by(fn {trace, _mod, _role} -> trace.pid end)
 
     proc_pids = Map.keys(matched_procs) |> MapSet.new()
     call_pids = Map.keys(spawned_calls_by_pid) |> MapSet.new()
@@ -1025,33 +1047,56 @@ defmodule Perfetto.ExUnitFormatter.Writer do
 
   # --- Helpers ---
 
-  defp resolve_module(trace, module_names, pid_cache, spawn_tree) do
+  defp resolve_module(trace, module_names, process_info, spawn_tree) do
     case find_test_module(trace.stacktrace, module_names) do
       nil ->
-        case Map.get(pid_cache, trace.pid) do
+        case Map.get(process_info, trace.pid) do
           nil ->
-            case find_ancestor_module(trace.pid, spawn_tree, pid_cache) do
+            case find_ancestor_module(trace.pid, spawn_tree, process_info) do
               nil ->
                 nil
 
               module_name ->
-                {module_name, :spawned, Map.put(pid_cache, trace.pid, {module_name, :spawned})}
+                new_pi =
+                  Map.put(process_info, trace.pid, %{
+                    role: :spawned,
+                    module: module_name,
+                    test_key: nil
+                  })
+
+                {module_name, :spawned, new_pi}
             end
 
-          {module_name, kind} ->
-            {module_name, kind, pid_cache}
+          %{module: module_name, role: role} when not is_nil(module_name) ->
+            {module_name, role, process_info}
+
+          _ ->
+            nil
         end
 
       module_name ->
-        {module_name, :direct, Map.put(pid_cache, trace.pid, {module_name, :direct})}
+        # Stacktrace proves this pid runs code from this module.
+        # Use the existing role if known, otherwise infer from context.
+        existing = Map.get(process_info, trace.pid)
+        role = if existing, do: existing.role || :module, else: :module
+
+        new_pi =
+          Map.update(
+            process_info,
+            trace.pid,
+            %{role: :module, module: module_name, test_key: nil},
+            fn info -> %{info | module: module_name} end
+          )
+
+        {module_name, role, new_pi}
     end
   end
 
-  defp find_ancestor_module(pid, spawn_tree, pid_cache) do
-    find_ancestor_module(pid, spawn_tree, pid_cache, MapSet.new())
+  defp find_ancestor_module(pid, spawn_tree, process_info) do
+    find_ancestor_module(pid, spawn_tree, process_info, MapSet.new())
   end
 
-  defp find_ancestor_module(pid, spawn_tree, pid_cache, visited) do
+  defp find_ancestor_module(pid, spawn_tree, process_info, visited) do
     if MapSet.member?(visited, pid) do
       nil
     else
@@ -1060,22 +1105,40 @@ defmodule Perfetto.ExUnitFormatter.Writer do
           nil
 
         parent_pid ->
-          case Map.get(pid_cache, parent_pid) do
+          case Map.get(process_info, parent_pid) do
             nil ->
-              find_ancestor_module(parent_pid, spawn_tree, pid_cache, MapSet.put(visited, pid))
+              find_ancestor_module(
+                parent_pid,
+                spawn_tree,
+                process_info,
+                MapSet.put(visited, pid)
+              )
 
-            {module_name, _kind} ->
+            %{module: module_name} when not is_nil(module_name) ->
               module_name
+
+            _ ->
+              find_ancestor_module(
+                parent_pid,
+                spawn_tree,
+                process_info,
+                MapSet.put(visited, pid)
+              )
           end
       end
     end
   end
 
-  defp find_test_module(stacktrace, module_name_set) do
+  defp find_test_module({:current_stacktrace, frames}, module_name_set),
+    do: find_test_module(frames, module_name_set)
+
+  defp find_test_module(stacktrace, module_name_set) when is_list(stacktrace) do
     Enum.find_value(stacktrace, fn {mod, _fun, _arity, _loc} ->
       if MapSet.member?(module_name_set, mod), do: mod
     end)
   end
+
+  defp find_test_module(_other, _module_name_set), do: nil
 
   defp format_mfa({m, f, a}) do
     mod_str =

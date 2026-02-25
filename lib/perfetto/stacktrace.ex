@@ -26,6 +26,8 @@ defmodule Perfetto.Stacktrace do
 
   Frames are reversed to match Perfetto's bottom-to-top ordering.
   """
+  def from_otp({:current_stacktrace, frames}), do: from_otp(frames)
+
   def from_otp(stacktrace) when is_list(stacktrace) do
     stacktrace
     |> Enum.map(&otp_entry_to_frame/1)
