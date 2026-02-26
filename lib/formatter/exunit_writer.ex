@@ -88,6 +88,9 @@ defmodule Perfetto.ExUnitFormatter.Writer do
       # or spawned helper. Used during flush to determine rendering target.
       # %{pid => :module | :test | :spawned}
       pid_roles: %{},
+      # Set of pids known to descend from a :test-role process.
+      # Used to filter spawned tracks to only show test-relevant processes.
+      test_descendants: MapSet.new(),
       # Test outcomes (for future phase — eagerly pushed from Formatter)
       test_outcomes: %{},
       pending_outcome_spans: %{}
@@ -170,11 +173,11 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     state = log_tracker_warnings(state, warnings)
     # Process streams from register_seed first (children unblocked by seed),
     # then streams from handle_trace (the current message + any staleness flushes)
-    all_streams = merge_released_streams(seed_streams, streams)
+    all_streams = seed_streams ++ streams
 
     state =
-      if map_size(all_streams) > 0 do
-        total = all_streams |> Map.values() |> Enum.map(&length/1) |> Enum.sum()
+      if all_streams != [] do
+        total = all_streams |> Enum.map(fn {_pid, evts} -> length(evts) end) |> Enum.sum()
         dbg = state.dbg_counts
 
         dbg = %{
@@ -206,13 +209,6 @@ defmodule Perfetto.ExUnitFormatter.Writer do
       end
 
     put_in(state.dbg_counts[key], state.dbg_counts[key] + 1)
-  end
-
-  defp merge_released_streams(a, b) when map_size(a) == 0, do: b
-  defp merge_released_streams(a, b) when map_size(b) == 0, do: a
-
-  defp merge_released_streams(a, b) do
-    Map.merge(a, b, fn _pid, events_a, events_b -> events_a ++ events_b end)
   end
 
   # --- Cast handlers ---
@@ -289,10 +285,10 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     # Drain all remaining buffered events from ProcessTracker
     {tracker, streams, warnings} = ProcessTracker.drain(state.tracker)
 
-    if map_size(streams) > 0 do
-      drain_events = streams |> Map.values() |> Enum.map(&length/1) |> Enum.sum()
+    if streams != [] do
+      drain_events = streams |> Enum.map(fn {_pid, evts} -> length(evts) end) |> Enum.sum()
 
-      IO.puts("[perfetto] drain released #{drain_events} events for #{map_size(streams)} pids")
+      IO.puts("[perfetto] drain released #{drain_events} events for #{length(streams)} pids")
     end
 
     state = %{state | tracker: tracker}
@@ -406,20 +402,11 @@ defmodule Perfetto.ExUnitFormatter.Writer do
       {tracker, streams} = ProcessTracker.register_seed(tracker, pid, module)
       {:seed_test, tracker, put_pid_role(pid_roles, pid, :test), streams}
     else
-      {nil, tracker, pid_roles, %{}}
+      {nil, tracker, pid_roles, []}
     end
   end
 
-  defp maybe_register_seed(
-         tracker,
-         pid_roles,
-         {:trace_ts, pid, :call, {ExUnit.Runner, :run, _args}, _ts}
-       ) do
-    {tracker, streams} = ProcessTracker.register_seed(tracker, pid, :suite)
-    {:seed_suite, tracker, pid_roles, streams}
-  end
-
-  defp maybe_register_seed(tracker, pid_roles, _msg), do: {nil, tracker, pid_roles, %{}}
+  defp maybe_register_seed(tracker, pid_roles, _msg), do: {nil, tracker, pid_roles, []}
 
   # Authoritative roles (:module, :test) always win over :spawned.
   defp put_pid_role(pid_roles, pid, role) when role in [:module, :test] do
@@ -554,6 +541,17 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     child_group = ProcessTracker.group(state.tracker, child_pid) || group
 
     state = %{state | pid_roles: pid_roles}
+
+    # Propagate test-descendant status: if parent is a :test pid or itself a
+    # test descendant, mark the child as a test descendant too.
+    is_test_descendant =
+      Map.get(state.pid_roles, parent_pid) == :test or
+        MapSet.member?(state.test_descendants, parent_pid)
+
+    state =
+      if is_test_descendant,
+        do: %{state | test_descendants: MapSet.put(state.test_descendants, child_pid)},
+        else: state
 
     if child_role == :spawned do
       proc_spans =
@@ -870,6 +868,12 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         Map.get(state.pid_roles, trace.pid) in [:module, :test]
       end)
 
+    # Filter spawned traces to test descendants only
+    spawned_traces =
+      Enum.filter(spawned_traces, fn trace ->
+        MapSet.member?(state.test_descendants, trace.pid)
+      end)
+
     modules_map = %{module_name => %{uuid: module_uuid}}
     direct_packets = build_direct_trace_packets(direct_traces, modules_map, offset)
 
@@ -882,6 +886,12 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         Map.get(state.pid_roles, pid) in [:module, :test]
       end)
 
+    # Filter to test descendants only — exclude ExUnit infra spawns
+    matched_procs =
+      Map.filter(matched_procs, fn {pid, _} ->
+        MapSet.member?(state.test_descendants, pid)
+      end)
+
     state = %{state | proc_spans: remaining_procs}
 
     # Pop spawn events for this module, filtering out module/test pids
@@ -890,6 +900,12 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     module_spawn_events =
       Enum.reject(all_spawn_events, fn event ->
         Map.get(state.pid_roles, event.child_pid) in [:module, :test]
+      end)
+
+    # Filter spawn events to test descendants only
+    module_spawn_events =
+      Enum.filter(module_spawn_events, fn event ->
+        MapSet.member?(state.test_descendants, event.child_pid)
       end)
 
     state = %{state | spawn_events: remaining_spawn_events}

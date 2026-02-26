@@ -474,7 +474,8 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
     @tag :tmp_dir
     test "records spawned process lifetime and associates with module", %{tmp_dir: tmp_dir} do
       {writer, path} = start_writer(tmp_dir)
-      parent_pid = self()
+      module_pid = self()
+      test_pid = spawn(fn -> :ok end)
       child_pid = spawn(fn -> :ok end)
       Process.sleep(1)
       module = MyApp.SpawnTest
@@ -484,25 +485,48 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
 
       send(
         writer,
-        {:trace_ts, parent_pid, :call, {ExUnit.Runner, :run_module, [nil, module]}, module, ts0}
+        {:trace_ts, module_pid, :call, {ExUnit.Runner, :run_module, [nil, module]}, module, ts0}
       )
 
-      # Spawn event
+      # Spawn test process from module and seed it as :test
+      send(
+        writer,
+        {:trace_ts, module_pid, :spawn, test_pid, {ExUnit.Runner, :spawn_test_monitor, 4},
+         mono_native(600_000)}
+      )
+
+      test_struct = %{module: module, name: :"test spawn tracking"}
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :call, {ExUnit.Runner, :exec_test, [test_struct, nil]}, test_struct,
+         mono_native(700_000)}
+      )
+
+      # Test process spawns child
       ts_spawn = mono_native(1_000_000)
 
       send(
         writer,
-        {:trace_ts, parent_pid, :spawn, child_pid, {Task, :start, 1}, ts_spawn}
+        {:trace_ts, test_pid, :spawn, child_pid, {Task, :start, 1}, ts_spawn}
       )
 
-      # Exit event
+      # Exit events
       ts_exit = mono_native(3_000_000)
       send(writer, {:trace_ts, child_pid, :exit, :normal, ts_exit})
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok,
+         mono_native(4_000_000)}
+      )
+
+      send(writer, {:trace_ts, test_pid, :exit, :shutdown, mono_native(4_100_000)})
 
       # Close module
       send(
         writer,
-        {:trace_ts, parent_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
+        {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
          mono_native(5_000_000)}
       )
 
@@ -867,6 +891,7 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
       # appear on a spawned track under the module.
       {writer, path} = start_writer(tmp_dir, trace_config: [{Process, :sleep, 1}])
       module_pid = self()
+      test_pid = spawn(fn -> :ok end)
       child_pid = spawn(fn -> :ok end)
       Process.sleep(1)
       module = MyApp.LateDataTest
@@ -878,13 +903,28 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(1_000_000)}
       )
 
-      # 2. Spawn the child (associates child_pid with module via ProcessTracker)
+      # 2. Spawn test pid and seed it as :test
       send(
         writer,
-        {:trace_ts, module_pid, :spawn, child_pid, {Task, :start, 1}, mono_native(2_000_000)}
+        {:trace_ts, module_pid, :spawn, test_pid, {ExUnit.Runner, :spawn_test_monitor, 4},
+         mono_native(1_200_000)}
       )
 
-      # 3. Child produces a traced call BEFORE module returns
+      test_struct = %{module: module, name: :"test late data"}
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :call, {ExUnit.Runner, :exec_test, [test_struct, nil]}, test_struct,
+         mono_native(1_500_000)}
+      )
+
+      # 3. Test process spawns the child (associates child_pid with module via ProcessTracker)
+      send(
+        writer,
+        {:trace_ts, test_pid, :spawn, child_pid, {Task, :start, 1}, mono_native(2_000_000)}
+      )
+
+      # 4. Child produces a traced call BEFORE module returns
       send(
         writer,
         {:trace_ts, child_pid, :call, {Process, :sleep, [100]},
@@ -897,10 +937,18 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
         {:trace_ts, child_pid, :return_from, {Process, :sleep, 1}, :ok, mono_native(2_800_000)}
       )
 
-      # 4. Child exits
+      # 5. Child exits, test closes
       send(writer, {:trace_ts, child_pid, :exit, :normal, mono_native(2_900_000)})
 
-      # 5. Close the module span — triggers deferred flush
+      send(
+        writer,
+        {:trace_ts, test_pid, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok,
+         mono_native(2_950_000)}
+      )
+
+      send(writer, {:trace_ts, test_pid, :exit, :shutdown, mono_native(2_960_000)})
+
+      # 6. Close the module span — triggers deferred flush
       send(
         writer,
         {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
@@ -961,6 +1009,7 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
       # in the :unmatched/fallback bucket during drain.
       {writer, path} = start_writer(tmp_dir, trace_config: [{Process, :sleep, 1}])
       module_pid = self()
+      test_pid = spawn(fn -> :ok end)
       child_pid = spawn(fn -> :ok end)
       Process.sleep(1)
       module = MyApp.LateDataFallbackTest
@@ -972,13 +1021,36 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(1_000_000)}
       )
 
-      # 2. Spawn the child
+      # 2. Spawn test pid and seed as :test
       send(
         writer,
-        {:trace_ts, module_pid, :spawn, child_pid, {Task, :start, 1}, mono_native(2_000_000)}
+        {:trace_ts, module_pid, :spawn, test_pid, {ExUnit.Runner, :spawn_test_monitor, 4},
+         mono_native(1_200_000)}
       )
 
-      # 3. Close the module span — triggers flush and prunes child_pid
+      test_struct = %{module: module, name: :"test late fallback"}
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :call, {ExUnit.Runner, :exec_test, [test_struct, nil]}, test_struct,
+         mono_native(1_500_000)}
+      )
+
+      # 3. Test spawns the child
+      send(
+        writer,
+        {:trace_ts, test_pid, :spawn, child_pid, {Task, :start, 1}, mono_native(2_000_000)}
+      )
+
+      # 4. Close test and module — triggers flush and prunes child_pid
+      send(
+        writer,
+        {:trace_ts, test_pid, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok,
+         mono_native(2_500_000)}
+      )
+
+      send(writer, {:trace_ts, test_pid, :exit, :shutdown, mono_native(2_600_000)})
+
       send(
         writer,
         {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
@@ -1361,7 +1433,16 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(900_000)}
       )
 
-      # 2. Child produces a traced call while buffered
+      # 2. Child is seeded as :test via exec_test (also while buffered)
+      test_struct = %{module: module, name: :"test seed stream"}
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :call, {ExUnit.Runner, :exec_test, [test_struct, nil]}, test_struct,
+         mono_native(920_000)}
+      )
+
+      # 3. Child produces a traced call while buffered
       stacktrace = [{MyApp.SeedStreamTest, :test_seed, 1, [file: ~c"test.exs", line: 10]}]
 
       send(
@@ -1369,7 +1450,7 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
         {:trace_ts, test_pid, :call, {Process, :sleep, [100]}, stacktrace, mono_native(950_000)}
       )
 
-      # 3. Now the parent's :call for run_module arrives — this triggers
+      # 4. Now the parent's :call for run_module arrives — this triggers
       #    register_seed, which should release the child's buffered events
       send(
         writer,
@@ -1377,20 +1458,26 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(1_000_000)}
       )
 
-      # 4. Child returns from traced call
+      # 5. Child returns from traced call
       send(
         writer,
         {:trace_ts, test_pid, :return_from, {Process, :sleep, 1}, :ok, mono_native(1_100_000)}
       )
 
-      # 5. Now parent spawns child (spawn-side, may arrive after spawned)
+      # 6. Now parent spawns child (spawn-side, may arrive after spawned)
       send(
         writer,
         {:trace_ts, module_pid, :spawn, test_pid, {ExUnit.Runner, :spawn_test_monitor, 4},
          mono_native(900_000)}
       )
 
-      # 6. Child exits and module completes
+      # 7. Close test and module
+      send(
+        writer,
+        {:trace_ts, test_pid, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok,
+         mono_native(1_150_000)}
+      )
+
       send(
         writer,
         {:trace_ts, test_pid, :exit, :shutdown, mono_native(1_200_000)}
@@ -1516,6 +1603,7 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
     test "grandchild spawned by child is associated with same module", %{tmp_dir: tmp_dir} do
       {writer, path} = start_writer(tmp_dir)
       module_pid = self()
+      test_pid = spawn(fn -> :ok end)
       child_pid = spawn(fn -> :ok end)
       grandchild_pid = spawn(fn -> :ok end)
       Process.sleep(1)
@@ -1528,21 +1616,44 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(1_000_000)}
       )
 
-      # Module spawns child
+      # Spawn test pid and seed as :test
       send(
         writer,
-        {:trace_ts, module_pid, :spawn, child_pid, {Task, :start, 1}, mono_native(2_000_000)}
+        {:trace_ts, module_pid, :spawn, test_pid, {ExUnit.Runner, :spawn_test_monitor, 4},
+         mono_native(1_200_000)}
       )
 
-      # Child spawns grandchild
+      test_struct = %{module: module, name: :"test transitive spawn"}
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :call, {ExUnit.Runner, :exec_test, [test_struct, nil]}, test_struct,
+         mono_native(1_500_000)}
+      )
+
+      # Test spawns child
+      send(
+        writer,
+        {:trace_ts, test_pid, :spawn, child_pid, {Task, :start, 1}, mono_native(2_000_000)}
+      )
+
+      # Child spawns grandchild (transitive test descendant)
       send(
         writer,
         {:trace_ts, child_pid, :spawn, grandchild_pid, {Task, :start, 1}, mono_native(2_500_000)}
       )
 
-      # Both exit
+      # All exit
       send(writer, {:trace_ts, grandchild_pid, :exit, :normal, mono_native(3_000_000)})
       send(writer, {:trace_ts, child_pid, :exit, :normal, mono_native(3_500_000)})
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok,
+         mono_native(3_600_000)}
+      )
+
+      send(writer, {:trace_ts, test_pid, :exit, :shutdown, mono_native(3_700_000)})
 
       # Close module
       send(
@@ -1567,6 +1678,140 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
 
       assert length(spawned_descs) >= 2,
              "Both child and grandchild should have spawned track descriptors"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Test-descendant filtering
+  # ---------------------------------------------------------------------------
+
+  describe "test-descendant filtering" do
+    @tag :tmp_dir
+    test "non-test-descendant spawned process is filtered out", %{tmp_dir: tmp_dir} do
+      # A spawned child of a :module-role pid (simulating setup_all or infra spawn)
+      # should NOT get a spawned track.
+      {writer, path} = start_writer(tmp_dir)
+      module_pid = self()
+      infra_pid = spawn(fn -> :ok end)
+      Process.sleep(1)
+      module = MyApp.FilterTest
+
+      send(
+        writer,
+        {:trace_ts, module_pid, :call, {ExUnit.Runner, :run_module, [nil, module]}, module,
+         mono_native(1_000_000)}
+      )
+
+      # Module spawns infra process directly (not from a test pid)
+      send(
+        writer,
+        {:trace_ts, module_pid, :spawn, infra_pid, {ExUnit.Runner, :setup_all, 1},
+         mono_native(1_500_000)}
+      )
+
+      send(writer, {:trace_ts, infra_pid, :exit, :normal, mono_native(2_500_000)})
+
+      send(
+        writer,
+        {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
+         mono_native(3_000_000)}
+      )
+
+      packets = flush_and_decode(writer, path)
+      descriptors = find_track_descriptors(packets)
+
+      spawned_descs =
+        Enum.filter(descriptors, fn pkt ->
+          desc = descriptor_data(pkt)
+
+          case desc.static_or_dynamic_name do
+            {:name, name} -> String.contains?(name, "spawned")
+            _ -> false
+          end
+        end)
+
+      # No spawned tracks — infra process is not a test descendant
+      assert spawned_descs == [],
+             "Non-test-descendant spawned process should not get a track"
+    end
+
+    @tag :tmp_dir
+    test "transitive test descendant gets a spawned track", %{tmp_dir: tmp_dir} do
+      # Test pid spawns child, child spawns grandchild. Both child and
+      # grandchild should appear as spawned tracks (transitive test descendants).
+      {writer, path} = start_writer(tmp_dir)
+      module_pid = self()
+      test_pid = spawn(fn -> :ok end)
+      child_pid = spawn(fn -> :ok end)
+      grandchild_pid = spawn(fn -> :ok end)
+      Process.sleep(1)
+      module = MyApp.TransitiveFilterTest
+
+      send(
+        writer,
+        {:trace_ts, module_pid, :call, {ExUnit.Runner, :run_module, [nil, module]}, module,
+         mono_native(1_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, module_pid, :spawn, test_pid, {ExUnit.Runner, :spawn_test_monitor, 4},
+         mono_native(1_200_000)}
+      )
+
+      test_struct = %{module: module, name: :"test transitive filter"}
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :call, {ExUnit.Runner, :exec_test, [test_struct, nil]}, test_struct,
+         mono_native(1_500_000)}
+      )
+
+      # Test spawns child
+      send(
+        writer,
+        {:trace_ts, test_pid, :spawn, child_pid, {Task, :start, 1}, mono_native(2_000_000)}
+      )
+
+      # Child spawns grandchild
+      send(
+        writer,
+        {:trace_ts, child_pid, :spawn, grandchild_pid, {Task, :start, 1}, mono_native(2_500_000)}
+      )
+
+      # All exit
+      send(writer, {:trace_ts, grandchild_pid, :exit, :normal, mono_native(3_000_000)})
+      send(writer, {:trace_ts, child_pid, :exit, :normal, mono_native(3_500_000)})
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok,
+         mono_native(3_600_000)}
+      )
+
+      send(writer, {:trace_ts, test_pid, :exit, :shutdown, mono_native(3_700_000)})
+
+      send(
+        writer,
+        {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
+         mono_native(4_000_000)}
+      )
+
+      packets = flush_and_decode(writer, path)
+      descriptors = find_track_descriptors(packets)
+
+      spawned_descs =
+        Enum.filter(descriptors, fn pkt ->
+          desc = descriptor_data(pkt)
+
+          case desc.static_or_dynamic_name do
+            {:name, name} -> String.contains?(name, "spawned")
+            _ -> false
+          end
+        end)
+
+      assert length(spawned_descs) >= 2,
+             "Both child and grandchild (transitive test descendants) should have spawned tracks"
     end
   end
 

@@ -54,8 +54,10 @@ defmodule Perfetto.ProcessTracker do
 
   This module is a pure data structure (no GenServer). The owner feeds in raw
   trace tuples via `handle_trace/2` and gets back `{tracker, streams, warnings}`
-  where `streams` is `%{pid => [events]}` — per-process event streams that are
-  now safe to process, and `warnings` is a list of `{:stale_process, pid, age_ns}`.
+  where `streams` is `[{pid, [events]}]` — an ordered list of per-process event
+  streams that are now safe to process (parent entries appear before child
+  entries within a single call), and `warnings` is a list of
+  `{:stale_process, pid, age_ns}`.
 
   At teardown, `drain/1` releases all still-pending buffers so their events
   are not lost.
@@ -170,19 +172,19 @@ defmodule Perfetto.ProcessTracker do
       for {child_pid, %{parent: ^pid} = pending} <- tracker.pending,
           do: {child_pid, pending}
 
-    Enum.reduce(children, {tracker, %{}}, fn {child_pid, pending}, {trk, acc} ->
+    Enum.reduce(children, {tracker, []}, fn {child_pid, pending}, {trk, acc} ->
       {trk, new_streams} = resolve_child(trk, pid, child_pid, pending.mfa, pending.ts)
-      {trk, merge_streams(acc, new_streams)}
+      {trk, acc ++ new_streams}
     end)
   end
 
-  @typedoc "Per-process streams of released events."
-  @type streams :: %{pid() => [tuple()]}
+  @typedoc "Per-process streams of released events, ordered parent-before-child."
+  @type streams :: [{pid(), [tuple()]}]
 
   @doc """
   Feeds a raw trace message into the tracker. Returns `{tracker, streams, warnings}`
-  where `streams` is `%{pid => [events]}` — per-process event lists whose
-  originating process now has a known group, in stream order; and `warnings`
+  where `streams` is `[{pid, [events]}]` — an ordered list of per-process
+  event streams whose originating process now has a known group; and `warnings`
   is a list of `{:stale_process, pid, age_ns}` for any stale entries flushed.
 
   Handles these trace message shapes:
@@ -215,11 +217,11 @@ defmodule Perfetto.ProcessTracker do
       case Map.get(tracker.pending, pid) do
         nil ->
           tracker = record_exit(tracker, pid, ts)
-          {tracker, %{pid => [msg]}}
+          {tracker, [{pid, [msg]}]}
 
         pending ->
           tracker = put_in(tracker.pending[pid], %{pending | buffer: [msg | pending.buffer]})
-          {tracker, %{}}
+          {tracker, []}
       end
 
     maybe_sweep_stale(tracker, streams)
@@ -233,18 +235,18 @@ defmodule Perfetto.ProcessTracker do
     {tracker, streams} =
       case Map.get(tracker.pending, pid) do
         nil ->
-          {tracker, %{pid => [msg]}}
+          {tracker, [{pid, [msg]}]}
 
         pending ->
           tracker = put_in(tracker.pending[pid], %{pending | buffer: [msg | pending.buffer]})
-          {tracker, %{}}
+          {tracker, []}
       end
 
     maybe_sweep_stale(tracker, streams)
   end
 
   def handle_trace(%__MODULE__{} = tracker, _msg) do
-    {tracker, %{}, []}
+    {tracker, [], []}
   end
 
   @doc """
@@ -287,12 +289,12 @@ defmodule Perfetto.ProcessTracker do
     watermark = tracker.watermark
 
     {streams, warnings, tracker} =
-      Enum.reduce(tracker.pending, {%{}, [], tracker}, fn {child_pid, pending},
-                                                          {acc, warns, trk} ->
+      Enum.reduce(tracker.pending, {[], [], tracker}, fn {child_pid, pending},
+                                                         {acc, warns, trk} ->
         trk = ensure_process_entry(trk, child_pid, pending)
         age = oldest_event_age(pending, watermark)
         warns = [{:stale_process, child_pid, age} | warns]
-        {Map.put(acc, child_pid, :lists.reverse(pending.buffer)), warns, trk}
+        {[{child_pid, :lists.reverse(pending.buffer)} | acc], warns, trk}
       end)
 
     tracker = %{tracker | pending: %{}, spawn_waiters: %{}}
@@ -364,15 +366,15 @@ defmodule Perfetto.ProcessTracker do
       {tracker, streams, []}
     else
       {new_streams, tracker} =
-        Enum.reduce(stale_pids, {%{}, tracker}, fn {pid, pending}, {acc, trk} ->
+        Enum.reduce(stale_pids, {[], tracker}, fn {pid, pending}, {acc, trk} ->
           trk = ensure_process_entry_with_group(trk, pid, pending, :unmatched)
           buffer = :lists.reverse(pending.buffer)
           trk = %{trk | pending: Map.delete(trk.pending, pid)}
-          {Map.put(acc, pid, buffer), trk}
+          {[{pid, buffer} | acc], trk}
         end)
 
       tracker = %{tracker | last_sweep_at: watermark}
-      {tracker, merge_streams(streams, new_streams), warnings}
+      {tracker, streams ++ new_streams, warnings}
     end
   end
 
@@ -401,16 +403,16 @@ defmodule Perfetto.ProcessTracker do
         tracker = put_in(tracker.pending[parent], parent_pending)
         waiters = Map.get(tracker.spawn_waiters, parent, [])
         tracker = put_in(tracker.spawn_waiters[parent], [{child, mfa, ts} | waiters])
-        {tracker, %{}}
+        {tracker, []}
 
       Map.has_key?(tracker.processes, child) ->
         # Duplicate :spawn — child already resolved
-        {tracker, %{}}
+        {tracker, []}
 
       true ->
         # Parent is resolved — resolve child immediately
         {tracker, child_streams} = resolve_child(tracker, parent, child, mfa, ts)
-        {tracker, merge_streams(%{parent => [spawn_msg]}, child_streams)}
+        {tracker, [{parent, [spawn_msg]} | child_streams]}
     end
   end
 
@@ -420,7 +422,7 @@ defmodule Perfetto.ProcessTracker do
     cond do
       Map.has_key?(tracker.processes, child) ->
         # Child already resolved (:spawn arrived first) — pass through
-        {tracker, %{child => [spawned_msg]}}
+        {tracker, [{child, [spawned_msg]}]}
 
       Map.has_key?(tracker.pending, child) ->
         # Already pending — just buffer the spawned msg
@@ -429,14 +431,14 @@ defmodule Perfetto.ProcessTracker do
         tracker =
           put_in(tracker.pending[child], %{pending | buffer: [spawned_msg | pending.buffer]})
 
-        {tracker, %{}}
+        {tracker, []}
 
       true ->
         # New child, parent's :spawn not yet seen — create pending entry
         oldest_ts = extract_ts(spawned_msg)
         pending = %{parent: parent, mfa: mfa, ts: ts, buffer: [spawned_msg], oldest_ts: oldest_ts}
         tracker = put_in(tracker.pending[child], pending)
-        {tracker, %{}}
+        {tracker, []}
     end
   end
 
@@ -466,7 +468,7 @@ defmodule Perfetto.ProcessTracker do
 
     tracker = put_in(tracker.spawn_tree[child], parent)
 
-    streams = if buffer != [], do: %{child => buffer}, else: %{}
+    streams = if buffer != [], do: [{child, buffer}], else: []
 
     # Recursively resolve waiters — children whose :spawn was buffered
     # in this process's buffer while it was pending
@@ -475,15 +477,8 @@ defmodule Perfetto.ProcessTracker do
 
     Enum.reduce(waiters, {tracker, streams}, fn {grandchild, gc_mfa, gc_ts}, {trk, acc} ->
       {trk, new_streams} = resolve_child(trk, child, grandchild, gc_mfa, gc_ts)
-      {trk, merge_streams(acc, new_streams)}
+      {trk, acc ++ new_streams}
     end)
-  end
-
-  defp merge_streams(a, b) when map_size(b) == 0, do: a
-  defp merge_streams(a, b) when map_size(a) == 0, do: b
-
-  defp merge_streams(a, b) do
-    Map.merge(a, b, fn _pid, events_a, events_b -> events_a ++ events_b end)
   end
 
   defp record_exit(tracker, pid, ts) do
