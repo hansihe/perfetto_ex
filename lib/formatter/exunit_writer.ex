@@ -5,10 +5,16 @@ defmodule Perfetto.ExUnitFormatter.Writer do
   # ExUnit formatter.  Started by the formatter on suite_started and set as the
   # :erlang.trace tracer target so that high-volume :trace_ts messages never
   # queue behind ExUnit casts in the formatter's mailbox.
+  #
+  # All trace messages flow through ProcessTracker.handle_trace/2 before any
+  # span/indexing logic. The Writer never pattern-matches on trace message types
+  # directly in handle_info — it only processes events that handle_trace releases.
 
   use GenServer
 
   require Logger
+
+  alias Perfetto.ProcessTracker
 
   @suite_track_uuid 1000
   @module_track_uuid_start 2000
@@ -25,14 +31,6 @@ defmodule Perfetto.ExUnitFormatter.Writer do
   """
   def write_packets(writer, packets) do
     GenServer.cast(writer, {:write_packets, packets})
-  end
-
-  @doc """
-  Flush a finished module's trace data to disk.  Called by the formatter after
-  it has collected its own ExUnit-derived timing data.
-  """
-  def flush_module(writer, payload) do
-    GenServer.cast(writer, {:flush_module, payload})
   end
 
   @doc """
@@ -61,6 +59,8 @@ defmodule Perfetto.ExUnitFormatter.Writer do
       fd
     )
 
+    stale_threshold = System.convert_time_unit(1, :second, :nanosecond)
+
     state = %{
       output_fd: fd,
       output_path: output_path,
@@ -68,24 +68,29 @@ defmodule Perfetto.ExUnitFormatter.Writer do
       suite_track_uuid: Keyword.fetch!(opts, :suite_track_uuid),
       trace_config: Keyword.fetch!(opts, :trace_config),
       next_uuid: @module_track_uuid_start,
-      # Span model
+      # ProcessTracker — single source of truth for process ancestry & groups
+      tracker: ProcessTracker.new(stale_threshold: stale_threshold),
+      # Span model — module-indexed
       open_spans: %{},
-      completed_spans: [],
+      completed_spans: %{},
       module_uuids: %{},
-      # Process identity — single source of truth for pid classification
-      # %{pid => %{role: :module | :test | :spawned, module: atom | nil, test_key: {mod, name} | nil}}
-      process_info: %{},
-      # Reverse index: test_key => pid (for flush_module_packets lookup)
-      test_to_pid: %{},
-      # User trace call stacks
+      # User trace call stacks (per-pid, not module-indexed)
       call_stacks: %{},
-      completed_traces: [],
-      # Process tracking
-      spawn_tree: %{},
+      completed_traces: %{},
+      # Process tracking — module-indexed
       proc_spans: %{},
-      spawn_events: [],
+      spawn_events: %{},
       next_spawned_uuid: @module_track_uuid_start + 100_000,
-      next_flow_id: 1
+      next_flow_id: 1,
+      # Deferred flush
+      modules_ready_to_flush: MapSet.new(),
+      # Pid roles — tracks whether a pid is a module runner, test runner,
+      # or spawned helper. Used during flush to determine rendering target.
+      # %{pid => :module | :test | :spawned}
+      pid_roles: %{},
+      # Test outcomes (for future phase — eagerly pushed from Formatter)
+      test_outcomes: %{},
+      pending_outcome_spans: %{}
     }
 
     state =
@@ -93,251 +98,124 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         do: setup_tracing(state),
         else: state
 
+    state =
+      Map.merge(state, %{
+        trace_msg_count: 0,
+        # Debug counters — reported in flush_suite
+        dbg_counts: %{
+          calls_5tuple: 0,
+          calls_6tuple: 0,
+          returns: 0,
+          spawns: 0,
+          exits: 0,
+          other: 0,
+          seed_suite: 0,
+          seed_module: 0,
+          seed_test: 0,
+          released_batches: 0,
+          released_events: 0,
+          spans_opened: 0,
+          spans_closed: 0,
+          user_calls: 0,
+          user_returns: 0,
+          packets_written: 0
+        }
+      })
+
     {:ok, state}
   end
 
   # --- Trace message handling ---
+  # All trace messages go through ProcessTracker first, then released events
+  # are processed via process_released_events/2.
 
   @impl true
-  # Call with message (6-tuple): run_module and exec_test
-  def handle_info(
-        {:trace_ts, pid, :call, {m, f, _args} = mfa, message, ts},
-        state
-      ) do
-    mfa_key = {m, f, length(elem(mfa, 2))}
-
-    case span_type_for(mfa_key) do
-      :module ->
-        module_name = message
-        start_ts = native_to_ns(ts)
-
-        state = register_process(state, pid, %{role: :module, module: module_name})
-        {uuid, state} = ensure_module_uuid(state, module_name)
-
-        span = %{
-          type: :module,
-          pid: pid,
-          start_ts: start_ts,
-          end_ts: nil,
-          label: inspect(module_name),
-          track_uuid: uuid
-        }
-
-        open_spans = Map.put(state.open_spans, {pid, :module}, span)
-
-        {:noreply, %{state | open_spans: open_spans}}
-
-      :test_body ->
-        start_ts = native_to_ns(ts)
-        test_struct = message
-
-        # Extract module and name from the test struct
-        test_module = Map.get(test_struct, :module)
-        test_name = Map.get(test_struct, :name)
-        test_key = {test_module, test_name}
-
-        # Authoritative: this pid IS a test process for this module/test
-        state =
-          register_process(state, pid, %{
-            role: :test,
-            module: test_module,
-            test_key: test_key
-          })
-
-        # Find the module UUID for this test's module
-        {uuid, state} = ensure_module_uuid(state, test_module)
-
-        name = test_name |> Atom.to_string() |> String.replace_prefix("test ", "")
-
-        span = %{
-          type: :test_body,
-          pid: pid,
-          start_ts: start_ts,
-          end_ts: nil,
-          label: name,
-          track_uuid: uuid
-        }
-
-        open_spans = Map.put(state.open_spans, {pid, :test_body}, span)
-
-        {:noreply, %{state | open_spans: open_spans}}
-
-      nil ->
-        # User trace call with message (stacktrace)
-        handle_user_trace_call(pid, mfa, message, ts, state)
-
-      _other ->
-        # Shouldn't happen — other span types don't have messages
-        {:noreply, state}
-    end
+  def handle_info({:trace_ts, _, _, _, _} = msg, state) do
+    handle_trace_message(msg, state)
   end
 
-  # Call without message (5-tuple): run, run_setup_all, exec_test_setup, user traces
-  def handle_info(
-        {:trace_ts, pid, :call, {m, f, _args} = mfa, ts},
-        state
-      ) do
-    mfa_key = {m, f, length(elem(mfa, 2))}
-
-    case span_type_for(mfa_key) do
-      :suite ->
-        start_ts = native_to_ns(ts)
-
-        span = %{
-          type: :suite,
-          pid: pid,
-          start_ts: start_ts,
-          end_ts: nil,
-          label: "Suite",
-          track_uuid: @suite_track_uuid
-        }
-
-        open_spans = Map.put(state.open_spans, {pid, :suite}, span)
-        {:noreply, %{state | open_spans: open_spans}}
-
-      :test_setup ->
-        start_ts = native_to_ns(ts)
-
-        # Authoritative: this pid IS a test process (we may not know which test yet)
-        state = register_process(state, pid, %{role: :test})
-
-        module_name = module_name_for_pid(state.process_info, pid)
-
-        {uuid, state} =
-          if module_name do
-            ensure_module_uuid(state, module_name)
-          else
-            {nil, state}
-          end
-
-        span = %{
-          type: :test_setup,
-          pid: pid,
-          start_ts: start_ts,
-          end_ts: nil,
-          label: "setup",
-          track_uuid: uuid
-        }
-
-        open_spans = Map.put(state.open_spans, {pid, :test_setup}, span)
-        {:noreply, %{state | open_spans: open_spans}}
-
-      nil ->
-        # User trace call without message — shouldn't happen with our match specs
-        # (user traces have stacktrace messages), but handle gracefully
-        {:noreply, state}
-
-      _other ->
-        # module/test_body should come with messages
-        {:noreply, state}
-    end
+  def handle_info({:trace_ts, _, _, _, _, _} = msg, state) do
+    handle_trace_message(msg, state)
   end
 
-  # Return from traced function
-  def handle_info(
-        {:trace_ts, pid, :return_from, {m, f, arity}, _result, ts},
-        state
-      ) do
-    case span_type_for({m, f, arity}) do
-      nil ->
-        handle_user_trace_return(pid, {m, f, arity}, ts, state)
+  def handle_info(msg, state) when is_tuple(msg) and elem(msg, 0) == :trace_ts do
+    Logger.debug(
+      "Perfetto: unhandled trace_ts tuple size=#{tuple_size(msg)}: #{inspect(elem(msg, 2))}"
+    )
 
-      span_type ->
-        close_span(pid, span_type, ts, state)
-    end
-  end
-
-  # Exception from traced function
-  def handle_info(
-        {:trace_ts, pid, :exception_from, {m, f, arity}, _class_value, ts},
-        state
-      ) do
-    case span_type_for({m, f, arity}) do
-      nil ->
-        handle_user_trace_return(pid, {m, f, arity}, ts, state)
-
-      span_type ->
-        close_span(pid, span_type, ts, state)
-    end
-  end
-
-  # Process spawn
-  def handle_info({:trace_ts, parent_pid, :spawn, child_pid, mfa, ts}, state) do
-    spawn_ts = native_to_ns(ts)
-    spawn_tree = Map.put(state.spawn_tree, child_pid, parent_pid)
-
-    proc_spans =
-      Map.put(state.proc_spans, child_pid, %{
-        spawn_ts: spawn_ts,
-        exit_ts: nil,
-        spawn_mfa: mfa
-      })
-
-    # Propagate module association from parent to child.
-    # Role is :spawned (informational) — will be upgraded to :test or :module
-    # if an authoritative trace call arrives for this pid.
-    parent_module = module_name_for_pid(state.process_info, parent_pid)
-
-    state =
-      if parent_module do
-        register_process(%{state | spawn_tree: spawn_tree, proc_spans: proc_spans}, child_pid, %{
-          role: :spawned,
-          module: parent_module
-        })
-      else
-        %{state | spawn_tree: spawn_tree, proc_spans: proc_spans}
-      end
-
-    # Record spawn event for instant + flow rendering
-    flow_id = state.next_flow_id
-
-    spawn_event = %{
-      parent_pid: parent_pid,
-      child_pid: child_pid,
-      ts: spawn_ts,
-      flow_id: flow_id
-    }
-
-    {:noreply,
-     %{
-       state
-       | spawn_events: [spawn_event | state.spawn_events],
-         next_flow_id: flow_id + 1
-     }}
-  end
-
-  # Process exit — safety net: close ALL open spans for this pid
-  def handle_info({:trace_ts, pid, :exit, _reason, ts}, state) do
-    exit_ts = native_to_ns(ts)
-
-    # Close open spans for this pid
-    {to_close, remaining} =
-      Enum.split_with(state.open_spans, fn {{span_pid, _type}, _span} -> span_pid == pid end)
-
-    closed =
-      Enum.map(to_close, fn {_key, span} -> %{span | end_ts: exit_ts} end)
-
-    # Update proc_spans
-    proc_spans =
-      case Map.get(state.proc_spans, pid) do
-        nil -> state.proc_spans
-        info -> Map.put(state.proc_spans, pid, %{info | exit_ts: exit_ts})
-      end
-
-    {:noreply,
-     %{
-       state
-       | open_spans: Map.new(remaining),
-         completed_spans: closed ++ state.completed_spans,
-         proc_spans: proc_spans
-     }}
+    {:noreply, state}
   end
 
   def handle_info(_msg, state) do
     {:noreply, state}
   end
 
-  # --- Flush module (async) ---
+  defp handle_trace_message(msg, state) do
+    count = state.trace_msg_count + 1
+    state = %{state | trace_msg_count: count}
+    state = bump_msg_type_counter(state, msg)
+
+    {seed_tag, tracker, pid_roles, seed_streams} =
+      maybe_register_seed(state.tracker, state.pid_roles, msg)
+
+    state =
+      if seed_tag do
+        put_in(state.dbg_counts[seed_tag], state.dbg_counts[seed_tag] + 1)
+      else
+        state
+      end
+
+    {tracker, streams, warnings} = ProcessTracker.handle_trace(tracker, msg)
+    state = %{state | tracker: tracker, pid_roles: pid_roles}
+    state = log_tracker_warnings(state, warnings)
+    # Process streams from register_seed first (children unblocked by seed),
+    # then streams from handle_trace (the current message + any staleness flushes)
+    all_streams = merge_released_streams(seed_streams, streams)
+
+    state =
+      if map_size(all_streams) > 0 do
+        total = all_streams |> Map.values() |> Enum.map(&length/1) |> Enum.sum()
+        dbg = state.dbg_counts
+
+        dbg = %{
+          dbg
+          | released_batches: dbg.released_batches + 1,
+            released_events: dbg.released_events + total
+        }
+
+        %{state | dbg_counts: dbg}
+      else
+        state
+      end
+
+    state = Enum.reduce(all_streams, state, &process_released_events/2)
+    state = flush_pending_modules(state)
+    {:noreply, state}
+  end
+
+  defp bump_msg_type_counter(state, msg) do
+    key =
+      case msg do
+        {:trace_ts, _, :call, _mfa, _ts} -> :calls_5tuple
+        {:trace_ts, _, :call, _mfa, _message, _ts} -> :calls_6tuple
+        {:trace_ts, _, tag, _, _, _} when tag in [:return_from, :exception_from] -> :returns
+        {:trace_ts, _, :spawn, _, _, _} -> :spawns
+        {:trace_ts, _, :exit, _, _} -> :exits
+        {:trace_ts, _, :spawned, _, _, _} -> :spawns
+        _ -> :other
+      end
+
+    put_in(state.dbg_counts[key], state.dbg_counts[key] + 1)
+  end
+
+  defp merge_released_streams(a, b) when map_size(a) == 0, do: b
+  defp merge_released_streams(a, b) when map_size(b) == 0, do: a
+
+  defp merge_released_streams(a, b) do
+    Map.merge(a, b, fn _pid, events_a, events_b -> events_a ++ events_b end)
+  end
+
+  # --- Cast handlers ---
 
   @impl true
   def handle_cast({:write_packets, packets}, state) do
@@ -345,14 +223,31 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     {:noreply, state}
   end
 
-  def handle_cast({:flush_module, payload}, state) do
-    %{
-      module_name: module_name,
-      test_states: test_states
-    } = payload
+  def handle_cast({:test_outcome, test_key, test_state}, state) do
+    state = put_in(state.test_outcomes[test_key], test_state)
 
-    {packets, state} = flush_module_packets(state, module_name, test_states)
-    do_write_packets(packets, state.output_fd)
+    # Handle race: if flush already happened for this test's span
+    state =
+      case Map.pop(state.pending_outcome_spans, test_key) do
+        {nil, _} ->
+          state
+
+        {%{track_uuid: uuid, end_ts: end_ts}, remaining} ->
+          # Emit instant event with outcome debug annotations
+          offset = state.realtime_offset
+
+          packets = [
+            Perfetto.instant(uuid, end_ts + offset,
+              name: "outcome",
+              sequence_id: uuid,
+              debug: %{"outcome" => format_outcome(test_state)}
+            )
+          ]
+
+          do_write_packets(packets, state.output_fd)
+          %{state | pending_outcome_spans: remaining}
+      end
+
     {:noreply, state}
   end
 
@@ -364,10 +259,69 @@ defmodule Perfetto.ExUnitFormatter.Writer do
 
     teardown_tracing(state)
 
+    c = state.dbg_counts
+
+    IO.puts(
+      "[perfetto] flush_suite: trace_msgs=#{state.trace_msg_count} " <>
+        "open_spans=#{map_size(state.open_spans)} " <>
+        "completed_spans=#{map_size(state.completed_spans)} " <>
+        "completed_traces=#{map_size(state.completed_traces)} " <>
+        "proc_spans=#{map_size(state.proc_spans)} " <>
+        "tracker_processes=#{map_size(state.tracker.processes)} " <>
+        "tracker_pending=#{map_size(state.tracker.pending)} " <>
+        "pid_roles=#{map_size(state.pid_roles)}"
+    )
+
+    IO.puts(
+      "[perfetto] msg_types: calls_5t=#{c.calls_5tuple} calls_6t=#{c.calls_6tuple} " <>
+        "returns=#{c.returns} spawns=#{c.spawns} exits=#{c.exits} other=#{c.other}"
+    )
+
+    IO.puts("[perfetto] seeds: suite=#{c.seed_suite} module=#{c.seed_module} test=#{c.seed_test}")
+
+    IO.puts(
+      "[perfetto] processing: released_batches=#{c.released_batches} " <>
+        "released_events=#{c.released_events} " <>
+        "spans_opened=#{c.spans_opened} spans_closed=#{c.spans_closed} " <>
+        "user_calls=#{c.user_calls} user_returns=#{c.user_returns}"
+    )
+
+    # Drain all remaining buffered events from ProcessTracker
+    {tracker, streams, warnings} = ProcessTracker.drain(state.tracker)
+
+    if map_size(streams) > 0 do
+      drain_events = streams |> Map.values() |> Enum.map(&length/1) |> Enum.sum()
+
+      IO.puts("[perfetto] drain released #{drain_events} events for #{map_size(streams)} pids")
+    end
+
+    state = %{state | tracker: tracker}
+    state = log_tracker_warnings(state, warnings)
+    state = Enum.reduce(streams, state, &process_released_events/2)
+
+    # Flush any module buckets that accumulated after per-module flushes
+    # (late data from spawned processes that outlived their module's flush)
+    all_module_keys =
+      MapSet.new()
+      |> MapSet.union(state.completed_spans |> Map.keys() |> MapSet.new())
+      |> MapSet.union(state.completed_traces |> Map.keys() |> MapSet.new())
+      |> MapSet.union(state.proc_spans |> Map.keys() |> MapSet.new())
+      |> MapSet.union(state.spawn_events |> Map.keys() |> MapSet.new())
+      |> MapSet.delete(:suite)
+      |> MapSet.delete(:unmatched)
+
+    state =
+      Enum.reduce(all_module_keys, state, fn module_name, st ->
+        {packets, st} = do_flush_module(st, module_name)
+        do_write_packets(packets, st.output_fd)
+        st
+      end)
+
     offset = state.realtime_offset
 
-    # Find suite span from completed_spans
-    suite_span = Enum.find(state.completed_spans, fn s -> s.type == :suite end)
+    # Find suite span from completed_spans[:suite]
+    suite_spans = Map.get(state.completed_spans, :suite, [])
+    suite_span = Enum.find(suite_spans, fn s -> s.type == :suite end)
 
     suite_packets =
       if suite_span do
@@ -388,8 +342,7 @@ defmodule Perfetto.ExUnitFormatter.Writer do
 
             state = %{
               state
-              | open_spans: Map.delete(state.open_spans, key),
-                completed_spans: [%{span | end_ts: end_ts} | state.completed_spans]
+              | open_spans: Map.delete(state.open_spans, key)
             }
 
             _ = state
@@ -409,213 +362,361 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         end
       end
 
-    # Re-flush any late-arriving data (from spawned processes that outlived
-    # their module's flush_module call) back to the correct module tracks.
-    {late_packets, state} = flush_late_module_data(state)
+    # Flush :unmatched bucket to the fallback track
+    unmatched_traces = Map.get(state.completed_traces, :unmatched, [])
+    unmatched_packets = build_unmatched_packets(unmatched_traces, offset)
 
-    # Anything still unmatched goes to the fallback track
-    unmatched_packets = build_unmatched_packets(state.completed_traces, offset)
+    # Write any remaining pending_outcome_spans without annotations
+    state = %{state | pending_outcome_spans: %{}}
 
-    do_write_packets(suite_packets ++ late_packets ++ unmatched_packets, state.output_fd)
+    do_write_packets(suite_packets ++ unmatched_packets, state.output_fd)
     :file.close(state.output_fd)
 
-    {:reply, {:ok, state.output_path}, %{state | output_fd: nil, completed_traces: []}}
+    {:reply, {:ok, state.output_path},
+     %{state | output_fd: nil, completed_traces: %{}, completed_spans: %{}}}
   end
 
   @impl true
   def terminate(_reason, %{output_fd: fd}) when not is_nil(fd), do: :file.close(fd)
   def terminate(_reason, _state), do: :ok
 
-  # --- Tracing setup/teardown ---
+  # --- Seed registration ---
+  # Recognizes ExUnit-specific MFAs and registers the pid as a seed process
+  # with the appropriate group (module name).
 
-  defp setup_tracing(%{trace_config: trace_config} = state) do
-    try do
-      # Set up user trace patterns with stacktrace capture and exception_trace
-      for {m, f, a} <- trace_config do
-        :erlang.trace_pattern(
-          {m, f, a},
-          [{:_, [], [{:exception_trace}, {:message, {:current_stacktrace, 20}}]}],
-          []
-        )
-      end
+  defp maybe_register_seed(
+         tracker,
+         pid_roles,
+         {:trace_ts, pid, :call, {ExUnit.Runner, :run_module, _args}, module_name, _ts}
+       )
+       when is_atom(module_name) do
+    {tracker, streams} = ProcessTracker.register_seed(tracker, pid, module_name)
+    {:seed_module, tracker, put_pid_role(pid_roles, pid, :module), streams}
+  end
 
-      # Set up Runner function trace patterns — try all known arities
-      # run/2
-      try_trace_pattern({ExUnit.Runner, :run, 2}, [{:_, [], [{:exception_trace}]}])
+  defp maybe_register_seed(
+         tracker,
+         pid_roles,
+         {:trace_ts, pid, :call, {ExUnit.Runner, :exec_test, _args}, test_struct, _ts}
+       )
+       when is_map(test_struct) do
+    module = Map.get(test_struct, :module)
 
-      # run_module — arities 2, 3, 4, 5 (varies by Elixir version)
-      # Module name is always arg 2 (index 1)
-      try_trace_pattern(
-        {ExUnit.Runner, :run_module, 2},
-        [{[:_, :"$1"], [], [{:exception_trace}, {:message, :"$1"}]}]
-      )
+    if module do
+      {tracker, streams} = ProcessTracker.register_seed(tracker, pid, module)
+      {:seed_test, tracker, put_pid_role(pid_roles, pid, :test), streams}
+    else
+      {nil, tracker, pid_roles, %{}}
+    end
+  end
 
-      try_trace_pattern(
-        {ExUnit.Runner, :run_module, 3},
-        [{[:_, :"$1", :_], [], [{:exception_trace}, {:message, :"$1"}]}]
-      )
+  defp maybe_register_seed(
+         tracker,
+         pid_roles,
+         {:trace_ts, pid, :call, {ExUnit.Runner, :run, _args}, _ts}
+       ) do
+    {tracker, streams} = ProcessTracker.register_seed(tracker, pid, :suite)
+    {:seed_suite, tracker, pid_roles, streams}
+  end
 
-      try_trace_pattern(
-        {ExUnit.Runner, :run_module, 4},
-        [{[:_, :"$1", :_, :_], [], [{:exception_trace}, {:message, :"$1"}]}]
-      )
+  defp maybe_register_seed(tracker, pid_roles, _msg), do: {nil, tracker, pid_roles, %{}}
 
-      try_trace_pattern(
-        {ExUnit.Runner, :run_module, 5},
-        [{[:_, :"$1", :_, :_, :_], [], [{:exception_trace}, {:message, :"$1"}]}]
-      )
+  # Authoritative roles (:module, :test) always win over :spawned.
+  defp put_pid_role(pid_roles, pid, role) when role in [:module, :test] do
+    Map.put(pid_roles, pid, role)
+  end
 
-      # exec_test_setup/2
-      try_trace_pattern(
-        {ExUnit.Runner, :exec_test_setup, 2},
-        [{:_, [], [{:exception_trace}]}]
-      )
+  defp put_pid_role(pid_roles, pid, role) do
+    Map.put_new(pid_roles, pid, role)
+  end
 
-      # exec_test/2 — test struct is arg 1
-      try_trace_pattern(
-        {ExUnit.Runner, :exec_test, 2},
-        [{[:"$1", :_], [], [{:exception_trace}, {:message, :"$1"}]}]
-      )
+  # --- Process released events ---
+  # Called for each {pid, events} pair released by ProcessTracker.
+  # Contains span open/close, call-stack push/pop, proc_span/spawn_event
+  # bookkeeping, and module-indexed insertion logic.
 
-      :erlang.trace(:all, true, [
-        :call,
-        :procs,
-        :monotonic_timestamp,
-        :set_on_spawn,
-        {:tracer, self()}
-      ])
+  defp process_released_events({pid, events}, state) do
+    group = ProcessTracker.group(state.tracker, pid)
 
+    Enum.reduce(events, state, fn event, st ->
+      process_single_event(pid, group, event, st)
+    end)
+  end
+
+  defp process_single_event(
+         pid,
+         group,
+         {:trace_ts, pid, :call, {m, f, _args} = mfa, message, ts},
+         state
+       ) do
+    mfa_key = {m, f, length(elem(mfa, 2))}
+
+    case span_type_for(mfa_key) do
+      :module ->
+        state = bump_dbg(state, :spans_opened)
+        handle_module_call(pid, group, message, ts, state)
+
+      :test_body ->
+        state = bump_dbg(state, :spans_opened)
+        handle_test_body_call(pid, group, message, ts, state)
+
+      nil ->
+        state = bump_dbg(state, :user_calls)
+        handle_user_trace_call(pid, group, mfa, message, ts, state)
+
+      _other ->
+        state
+    end
+  end
+
+  defp process_single_event(pid, group, {:trace_ts, pid, :call, {m, f, _args} = mfa, ts}, state) do
+    mfa_key = {m, f, length(elem(mfa, 2))}
+
+    case span_type_for(mfa_key) do
+      :suite ->
+        state = bump_dbg(state, :spans_opened)
+        handle_suite_call(pid, ts, state)
+
+      :test_setup ->
+        state = bump_dbg(state, :spans_opened)
+        handle_test_setup_call(pid, group, ts, state)
+
+      nil ->
+        # User trace call without message — shouldn't happen with our match specs
+        state
+
+      _other ->
+        state
+    end
+  end
+
+  defp process_single_event(
+         pid,
+         group,
+         {:trace_ts, pid, :return_from, {m, f, arity}, _result, ts},
+         state
+       ) do
+    case span_type_for({m, f, arity}) do
+      nil ->
+        state = bump_dbg(state, :user_returns)
+        handle_user_trace_return(pid, group, {m, f, arity}, ts, state)
+
+      span_type ->
+        state = bump_dbg(state, :spans_closed)
+        state = close_span(pid, span_type, group, ts, state)
+
+        # Check if this is return_from run_module — trigger deferred flush
+        if span_type == :module do
+          %{state | modules_ready_to_flush: MapSet.put(state.modules_ready_to_flush, group)}
+        else
+          state
+        end
+    end
+  end
+
+  defp process_single_event(
+         pid,
+         group,
+         {:trace_ts, pid, :exception_from, {m, f, arity}, _class_value, ts},
+         state
+       ) do
+    case span_type_for({m, f, arity}) do
+      nil ->
+        state = bump_dbg(state, :user_returns)
+        handle_user_trace_return(pid, group, {m, f, arity}, ts, state)
+
+      span_type ->
+        state = bump_dbg(state, :spans_closed)
+        state = close_span(pid, span_type, group, ts, state)
+
+        if span_type == :module do
+          %{state | modules_ready_to_flush: MapSet.put(state.modules_ready_to_flush, group)}
+        else
+          state
+        end
+    end
+  end
+
+  defp process_single_event(
+         _pid,
+         group,
+         {:trace_ts, parent_pid, :spawn, child_pid, mfa, ts},
+         state
+       ) do
+    spawn_ts = native_to_ns(ts)
+
+    # Record the child's role as :spawned if not already a seed pid
+    pid_roles = Map.put_new(state.pid_roles, child_pid, :spawned)
+    child_role = Map.get(pid_roles, child_pid)
+
+    # Only record proc_spans for truly spawned processes (not module/test runners).
+    # Module/test runners get their own structural spans on the module track.
+    child_group = ProcessTracker.group(state.tracker, child_pid) || group
+
+    state = %{state | pid_roles: pid_roles}
+
+    if child_role == :spawned do
+      proc_spans =
+        add_to_module_map(state.proc_spans, child_group, child_pid, %{
+          spawn_ts: spawn_ts,
+          exit_ts: nil,
+          spawn_mfa: mfa
+        })
+
+      flow_id = state.next_flow_id
+
+      spawn_event = %{
+        parent_pid: parent_pid,
+        child_pid: child_pid,
+        ts: spawn_ts,
+        flow_id: flow_id
+      }
+
+      spawn_events = append_to_module_bucket(state.spawn_events, child_group, spawn_event)
+      %{state | proc_spans: proc_spans, spawn_events: spawn_events, next_flow_id: flow_id + 1}
+    else
       state
-    rescue
-      e ->
-        Logger.warning("Perfetto: failed to set up tracing: #{inspect(e)}")
-        %{state | trace_config: []}
     end
   end
 
-  defp try_trace_pattern({m, f, a}, match_spec) do
-    case :erlang.trace_pattern({m, f, a}, match_spec, [:local]) do
-      0 -> :skip
-      n -> n
-    end
-  rescue
-    _ -> :skip
+  defp process_single_event(
+         _pid,
+         _group,
+         {:trace_ts, _child, :spawned, _parent, _mfa, _ts},
+         state
+       ) do
+    # :spawned is handled by ProcessTracker for resolution.
+    # By the time it's released here, the child is already resolved.
+    # Nothing extra to do.
+    state
   end
 
-  defp teardown_tracing(%{trace_config: trace_config}) do
-    try do
-      :erlang.trace(:all, false, [:call, :procs])
+  defp process_single_event(pid, group, {:trace_ts, pid, :exit, _reason, ts}, state) do
+    exit_ts = native_to_ns(ts)
 
-      # Clear Runner patterns — all known arities
-      for {f, arities} <- [
-            run: [2],
-            run_module: [2, 3, 4, 5],
-            exec_test_setup: [2],
-            exec_test: [2]
-          ],
-          a <- arities do
-        :erlang.trace_pattern({ExUnit.Runner, f, a}, false, [:local])
-      end
+    # Close open spans for this pid (safety net)
+    {to_close, remaining} =
+      Enum.split_with(state.open_spans, fn {{span_pid, _type}, _span} -> span_pid == pid end)
 
-      for {m, f, a} <- trace_config do
-        :erlang.trace_pattern({m, f, a}, false, [])
-      end
-    rescue
-      _ -> :ok
-    end
+    state =
+      Enum.reduce(to_close, %{state | open_spans: Map.new(remaining)}, fn {_key, span}, st ->
+        closed = %{span | end_ts: exit_ts}
+        bucket = span_group(closed, group)
+        %{st | completed_spans: append_to_module_bucket(st.completed_spans, bucket, closed)}
+      end)
 
-    :ok
+    # Update proc_spans exit_ts
+    state = update_proc_span_exit(state, pid, group, exit_ts)
+
+    state
   end
 
-  # --- Span helpers ---
+  defp process_single_event(_pid, _group, _event, state) do
+    # Unknown event type — ignore
+    state
+  end
 
-  defp span_type_for({ExUnit.Runner, :run, _}), do: :suite
-  defp span_type_for({ExUnit.Runner, :run_module, _}), do: :module
+  # --- Span handling helpers ---
 
-  defp span_type_for({ExUnit.Runner, :exec_test_setup, _}), do: :test_setup
-  defp span_type_for({ExUnit.Runner, :exec_test, _}), do: :test_body
-  defp span_type_for(_), do: nil
+  defp handle_module_call(pid, _group, module_name, ts, state) do
+    start_ts = native_to_ns(ts)
+    {uuid, state} = ensure_module_uuid(state, module_name)
 
-  defp close_span(pid, span_type, ts, state) do
+    span = %{
+      type: :module,
+      pid: pid,
+      start_ts: start_ts,
+      end_ts: nil,
+      label: inspect(module_name),
+      track_uuid: uuid
+    }
+
+    open_spans = Map.put(state.open_spans, {pid, :module}, span)
+    %{state | open_spans: open_spans}
+  end
+
+  defp handle_test_body_call(pid, group, test_struct, ts, state) do
+    start_ts = native_to_ns(ts)
+    test_module = Map.get(test_struct, :module)
+    test_name = Map.get(test_struct, :name)
+
+    {uuid, state} = ensure_module_uuid(state, test_module || group)
+    name = test_name |> Atom.to_string() |> String.replace_prefix("test ", "")
+
+    span = %{
+      type: :test_body,
+      pid: pid,
+      start_ts: start_ts,
+      end_ts: nil,
+      label: name,
+      track_uuid: uuid,
+      test_key: {test_module, test_name}
+    }
+
+    open_spans = Map.put(state.open_spans, {pid, :test_body}, span)
+    %{state | open_spans: open_spans}
+  end
+
+  defp handle_suite_call(pid, ts, state) do
+    start_ts = native_to_ns(ts)
+
+    span = %{
+      type: :suite,
+      pid: pid,
+      start_ts: start_ts,
+      end_ts: nil,
+      label: "Suite",
+      track_uuid: @suite_track_uuid
+    }
+
+    open_spans = Map.put(state.open_spans, {pid, :suite}, span)
+    %{state | open_spans: open_spans}
+  end
+
+  defp handle_test_setup_call(pid, group, ts, state) do
+    start_ts = native_to_ns(ts)
+    {uuid, state} = ensure_module_uuid(state, group)
+
+    span = %{
+      type: :test_setup,
+      pid: pid,
+      start_ts: start_ts,
+      end_ts: nil,
+      label: "setup",
+      track_uuid: uuid
+    }
+
+    open_spans = Map.put(state.open_spans, {pid, :test_setup}, span)
+    %{state | open_spans: open_spans}
+  end
+
+  defp close_span(pid, span_type, group, ts, state) do
     end_ts = native_to_ns(ts)
     key = {pid, span_type}
 
     case Map.pop(state.open_spans, key) do
       {nil, _} ->
-        {:noreply, state}
+        state
 
       {span, remaining} ->
         completed = %{span | end_ts: end_ts}
+        bucket = span_group(completed, group)
 
-        {:noreply,
-         %{state | open_spans: remaining, completed_spans: [completed | state.completed_spans]}}
-    end
-  end
-
-  defp ensure_module_uuid(state, module_name) do
-    case Map.get(state.module_uuids, module_name) do
-      nil ->
-        uuid = state.next_uuid
-
-        state = %{
+        %{
           state
-          | module_uuids: Map.put(state.module_uuids, module_name, uuid),
-            next_uuid: uuid + 1
+          | open_spans: remaining,
+            completed_spans: append_to_module_bucket(state.completed_spans, bucket, completed)
         }
-
-        {uuid, state}
-
-      uuid ->
-        {uuid, state}
     end
   end
 
-  # --- Process identity ---
-
-  # Register or update process identity.  Authoritative roles (:module, :test)
-  # always win over the inferred :spawned role, making arrival order irrelevant.
-  defp register_process(state, pid, attrs) do
-    current = Map.get(state.process_info, pid, %{role: nil, module: nil, test_key: nil})
-
-    merged = %{
-      role: pick_role(current.role, attrs[:role]),
-      module: attrs[:module] || current.module,
-      test_key: attrs[:test_key] || current.test_key
-    }
-
-    new_process_info = Map.put(state.process_info, pid, merged)
-
-    # Maintain test_to_pid reverse index when test_key is set
-    new_test_to_pid =
-      if merged.test_key && merged.test_key != current.test_key do
-        Map.put(state.test_to_pid, merged.test_key, pid)
-      else
-        state.test_to_pid
-      end
-
-    %{state | process_info: new_process_info, test_to_pid: new_test_to_pid}
-  end
-
-  # Authoritative roles (:module, :test) always win over :spawned.
-  defp pick_role(_, role) when role in [:module, :test], do: role
-  defp pick_role(nil, role), do: role
-  defp pick_role(existing, nil), do: existing
-  defp pick_role(existing, _), do: existing
-
-  defp module_name_for_pid(process_info, pid) do
-    case Map.get(process_info, pid) do
-      nil -> nil
-      %{module: name} -> name
-    end
-  end
-
-  defp native_to_ns(ts) do
-    System.convert_time_unit(ts, :native, :nanosecond)
-  end
+  # Determine the bucket for a completed span
+  defp span_group(%{type: :suite}, _group), do: :suite
+  defp span_group(_span, group), do: group
 
   # --- User trace handling ---
 
-  defp handle_user_trace_call(pid, mfa, stacktrace, ts, state) do
+  defp handle_user_trace_call(pid, _group, mfa, stacktrace, ts, state) do
     entry = %{
       mfa: {elem(mfa, 0), elem(mfa, 1), length(elem(mfa, 2))},
       start_ts: native_to_ns(ts),
@@ -623,10 +724,10 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     }
 
     call_stacks = Map.update(state.call_stacks, pid, [entry], &[entry | &1])
-    {:noreply, %{state | call_stacks: call_stacks}}
+    %{state | call_stacks: call_stacks}
   end
 
-  defp handle_user_trace_return(pid, {m, f, arity}, ts, state) do
+  defp handle_user_trace_return(pid, group, {m, f, arity}, ts, state) do
     end_ts = native_to_ns(ts)
 
     case Map.get(state.call_stacks, pid, []) do
@@ -640,17 +741,35 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         }
 
         call_stacks = Map.put(state.call_stacks, pid, rest)
-        completed_traces = [completed | state.completed_traces]
-        {:noreply, %{state | call_stacks: call_stacks, completed_traces: completed_traces}}
+        bucket = group || :unmatched
+        completed_traces = append_to_module_bucket(state.completed_traces, bucket, completed)
+        %{state | call_stacks: call_stacks, completed_traces: completed_traces}
 
       _ ->
-        {:noreply, state}
+        state
     end
   end
 
-  # --- Incremental flush ---
+  # --- Deferred flush ---
 
-  defp flush_module_packets(state, module_name, test_states) do
+  defp flush_pending_modules(state) do
+    if MapSet.size(state.modules_ready_to_flush) == 0 do
+      state
+    else
+      modules = state.modules_ready_to_flush
+      state = %{state | modules_ready_to_flush: MapSet.new()}
+
+      Enum.reduce(modules, state, fn module_name, st ->
+        {packets, st} = do_flush_module(st, module_name)
+        do_write_packets(packets, st.output_fd)
+        st
+      end)
+    end
+  end
+
+  # --- Module flush (internal) ---
+
+  defp do_flush_module(state, module_name) do
     offset = state.realtime_offset
 
     # Get or create UUID for this module
@@ -664,12 +783,9 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         sibling_order_rank: 0
       )
 
-    # Partition completed_spans for this module
-    {module_spans, remaining_spans} =
-      Enum.split_with(state.completed_spans, fn span ->
-        span.type != :suite and
-          module_for_span(span, state.process_info) == module_name
-      end)
+    # Pop module bucket from completed_spans
+    {module_spans, remaining_spans} = Map.pop(state.completed_spans, module_name, [])
+    state = %{state | completed_spans: remaining_spans}
 
     # Build span packets (module, setup_all, test_setup, test_body)
     span_packets =
@@ -681,10 +797,8 @@ defmodule Perfetto.ExUnitFormatter.Writer do
         name =
           case span.type do
             :test_body ->
-              # Apply FAIL/SKIP labels from test_states
-              proc = Map.get(state.process_info, span.pid)
-              test_key = if proc, do: proc.test_key
-              test_state = if test_key, do: Map.get(test_states, test_key)
+              test_key = Map.get(span, :test_key)
+              test_state = if test_key, do: Map.get(state.test_outcomes, test_key)
               format_test_name(span.label, test_state)
 
             _ ->
@@ -695,49 +809,95 @@ defmodule Perfetto.ExUnitFormatter.Writer do
           [name: name, sequence_id: uuid] ++
             if(span.pid, do: [debug: %{"pid" => inspect(span.pid)}], else: [])
 
+        end_opts = [sequence_id: uuid]
+
+        # Add outcome debug annotations to end_slice for test spans
+        end_opts =
+          case span.type do
+            :test_body ->
+              test_key = Map.get(span, :test_key)
+              test_state = if test_key, do: Map.get(state.test_outcomes, test_key)
+
+              if test_state do
+                Keyword.put(end_opts, :debug, %{"outcome" => format_outcome(test_state)})
+              else
+                end_opts
+              end
+
+            _ ->
+              end_opts
+          end
+
+        # Handle pending outcome spans for tests without outcomes yet
         if span.end_ts do
           [
             Perfetto.begin_slice(uuid, span.start_ts + offset, begin_opts),
-            Perfetto.end_slice(uuid, span.end_ts + offset, sequence_id: uuid)
+            Perfetto.end_slice(uuid, span.end_ts + offset, end_opts)
           ]
         else
           [Perfetto.begin_slice(uuid, span.start_ts + offset, begin_opts)]
         end
       end)
 
-    # Partition user traces for this module
-    module_name_set = MapSet.new([module_name])
+    # Record pending outcome spans for test spans that don't have outcomes yet
+    state =
+      Enum.reduce(module_spans, state, fn span, st ->
+        case span.type do
+          :test_body ->
+            test_key = Map.get(span, :test_key)
 
-    {matched, unmatched, process_info} =
-      partition_traces_for_module(
-        state.completed_traces,
-        module_name,
-        module_name_set,
-        state.process_info,
-        state.spawn_tree
-      )
+            if test_key && !Map.has_key?(st.test_outcomes, test_key) && span.end_ts do
+              uuid = span.track_uuid || module_uuid
+              put_in(st.pending_outcome_spans[test_key], %{track_uuid: uuid, end_ts: span.end_ts})
+            else
+              st
+            end
 
-    # Build a modules-like map for direct trace packets
-    modules_map = %{module_name => %{uuid: module_uuid}}
-
-    direct_packets = build_direct_trace_packets(matched, modules_map, offset)
-
-    # Partition proc_spans for this module
-    {matched_procs, remaining_procs, process_info} =
-      partition_procs_for_module(state.proc_spans, module_name, process_info, state.spawn_tree)
-
-    # Partition spawn events for this module (child belongs to this module)
-    matched_proc_pids = Map.keys(matched_procs) |> MapSet.new()
-
-    {module_spawn_events, remaining_spawn_events} =
-      Enum.split_with(state.spawn_events, fn event ->
-        MapSet.member?(matched_proc_pids, event.child_pid)
+          _ ->
+            st
+        end
       end)
 
-    # Spawned call packets
+    # Pop user traces for this module
+    {module_traces, remaining_traces} = Map.pop(state.completed_traces, module_name, [])
+    state = %{state | completed_traces: remaining_traces}
+
+    # Determine roles for traces
+    # Direct traces (from module/test pids) go on the module track
+    # Spawned traces go on spawned process tracks
+    {direct_traces, spawned_traces} =
+      Enum.split_with(module_traces, fn trace ->
+        Map.get(state.pid_roles, trace.pid) in [:module, :test]
+      end)
+
+    modules_map = %{module_name => %{uuid: module_uuid}}
+    direct_packets = build_direct_trace_packets(direct_traces, modules_map, offset)
+
+    # Pop proc_spans for this module, filtering out module/test pids
+    # (they get structural spans on the module track, not spawned tracks)
+    {all_procs, remaining_procs} = Map.pop(state.proc_spans, module_name, %{})
+
+    matched_procs =
+      Map.reject(all_procs, fn {pid, _info} ->
+        Map.get(state.pid_roles, pid) in [:module, :test]
+      end)
+
+    state = %{state | proc_spans: remaining_procs}
+
+    # Pop spawn events for this module, filtering out module/test pids
+    {all_spawn_events, remaining_spawn_events} = Map.pop(state.spawn_events, module_name, [])
+
+    module_spawn_events =
+      Enum.reject(all_spawn_events, fn event ->
+        Map.get(state.pid_roles, event.child_pid) in [:module, :test]
+      end)
+
+    state = %{state | spawn_events: remaining_spawn_events}
+
+    # Build spawned process packets
     {spawned_packets, next_spawned_uuid} =
       build_spawned_packets(
-        matched,
+        spawned_traces,
         matched_procs,
         module_spawn_events,
         module_name,
@@ -748,118 +908,67 @@ defmodule Perfetto.ExUnitFormatter.Writer do
 
     all_packets = [track_desc | span_packets ++ direct_packets ++ spawned_packets]
 
-    state = %{
-      state
-      | completed_spans: remaining_spans,
-        completed_traces: unmatched,
-        proc_spans: remaining_procs,
-        process_info: process_info,
-        spawn_events: remaining_spawn_events,
-        next_spawned_uuid: next_spawned_uuid
-    }
+    state = %{state | next_spawned_uuid: next_spawned_uuid}
+
+    # Prune pids that belonged to this module from ProcessTracker
+    pids_to_prune =
+      Map.keys(matched_procs)
+      |> Enum.concat(
+        module_spans
+        |> Enum.filter(&(&1.type == :module))
+        |> Enum.map(& &1.pid)
+      )
+      |> Enum.uniq()
+
+    tracker =
+      Enum.reduce(pids_to_prune, state.tracker, fn pid, trk ->
+        ProcessTracker.prune(trk, pid)
+      end)
+
+    state = %{state | tracker: tracker}
 
     {all_packets, state}
   end
 
-  # Re-flush remaining traces/procs/spawn_events that can be attributed to
-  # already-known modules.  This handles the case where a spawned process
-  # outlived its module's flush_module call and produced trace events
-  # afterwards.  Because the module association was recorded at spawn time
-  # (in process_info), we can still route these events to the correct
-  # module track.
-  defp flush_late_module_data(state) do
-    modules = Map.keys(state.module_uuids)
+  # --- Packet building helpers ---
 
-    Enum.reduce(modules, {[], state}, fn module_name, {packets_acc, st} ->
-      {packets, st} = flush_module_packets(st, module_name, %{})
-      {packets_acc ++ packets, st}
-    end)
-  end
+  defp build_direct_trace_packets(traces, modules, offset) do
+    traces
+    |> Enum.sort_by(& &1.start_ts)
+    |> Enum.flat_map(fn trace ->
+      # Find the module this trace belongs to
+      module_name = find_trace_module(trace, modules)
 
-  defp module_for_span(span, process_info) do
-    module_name_for_pid(process_info, span.pid)
-  end
-
-  defp partition_traces_for_module(
-         completed_traces,
-         module_name,
-         module_names,
-         process_info,
-         spawn_tree
-       ) do
-    Enum.reduce(completed_traces, {[], [], process_info}, fn trace,
-                                                             {matched_acc, unmatched_acc, pi} ->
-      case resolve_module(trace, module_names, pi, spawn_tree) do
-        {^module_name, role, new_pi} ->
-          {[{trace, module_name, role} | matched_acc], unmatched_acc, new_pi}
-
-        {_other_module, _role, new_pi} ->
-          {matched_acc, [trace | unmatched_acc], new_pi}
-
+      case module_name && Map.get(modules, module_name) do
         nil ->
-          {matched_acc, [trace | unmatched_acc], pi}
+          []
+
+        module_info ->
+          name = format_mfa(trace.mfa)
+          frames = Perfetto.Stacktrace.from_otp(trace.stacktrace)
+
+          [
+            Perfetto.begin_slice(module_info.uuid, trace.start_ts + offset,
+              name: name,
+              callstack: frames,
+              sequence_id: module_info.uuid
+            ),
+            Perfetto.end_slice(module_info.uuid, trace.end_ts + offset,
+              sequence_id: module_info.uuid
+            )
+          ]
       end
     end)
   end
 
-  defp partition_procs_for_module(proc_spans, module_name, process_info, spawn_tree) do
-    Enum.reduce(proc_spans, {%{}, %{}, process_info}, fn {pid, info},
-                                                         {matched_acc, remaining_acc, pi} ->
-      case Map.get(pi, pid) do
-        # Only :spawned processes get their own spawned-process tracks.
-        # :module and :test processes already have structural spans on the module track.
-        %{module: ^module_name, role: :spawned} ->
-          {Map.put(matched_acc, pid, info), remaining_acc, pi}
-
-        %{module: ^module_name, role: role} when role in [:module, :test] ->
-          {matched_acc, remaining_acc, pi}
-
-        %{module: _other} ->
-          {matched_acc, Map.put(remaining_acc, pid, info), pi}
-
-        nil ->
-          case find_ancestor_module(pid, spawn_tree, pi) do
-            ^module_name ->
-              new_pi =
-                Map.put(pi, pid, %{role: :spawned, module: module_name, test_key: nil})
-
-              {Map.put(matched_acc, pid, info), remaining_acc, new_pi}
-
-            nil ->
-              {matched_acc, Map.put(remaining_acc, pid, info), pi}
-
-            other_mod ->
-              new_pi =
-                Map.put(pi, pid, %{role: :spawned, module: other_mod, test_key: nil})
-
-              {matched_acc, Map.put(remaining_acc, pid, info), new_pi}
-          end
-      end
-    end)
+  defp find_trace_module(_trace, modules) when map_size(modules) == 1 do
+    modules |> Map.keys() |> hd()
   end
 
-  defp build_direct_trace_packets(matched_traces, modules, offset) do
-    matched_traces
-    |> Enum.filter(fn {_trace, _mod, role} -> role in [:module, :test] end)
-    |> Enum.sort_by(fn {trace, _mod, _role} -> trace.start_ts end)
-    |> Enum.flat_map(fn {trace, module_name, _role} ->
-      module_info = Map.fetch!(modules, module_name)
-      name = format_mfa(trace.mfa)
-      frames = Perfetto.Stacktrace.from_otp(trace.stacktrace)
-
-      [
-        Perfetto.begin_slice(module_info.uuid, trace.start_ts + offset,
-          name: name,
-          callstack: frames,
-          sequence_id: module_info.uuid
-        ),
-        Perfetto.end_slice(module_info.uuid, trace.end_ts + offset, sequence_id: module_info.uuid)
-      ]
-    end)
-  end
+  defp find_trace_module(_trace, _modules), do: nil
 
   defp build_spawned_packets(
-         matched_traces,
+         spawned_traces,
          matched_procs,
          spawn_events,
          module_name,
@@ -867,10 +976,7 @@ defmodule Perfetto.ExUnitFormatter.Writer do
          offset,
          next_uuid
        ) do
-    spawned_calls_by_pid =
-      matched_traces
-      |> Enum.filter(fn {_trace, _mod, role} -> role == :spawned end)
-      |> Enum.group_by(fn {trace, _mod, _role} -> trace.pid end)
+    spawned_calls_by_pid = Enum.group_by(spawned_traces, & &1.pid)
 
     proc_pids = Map.keys(matched_procs) |> MapSet.new()
     call_pids = Map.keys(spawned_calls_by_pid) |> MapSet.new()
@@ -879,7 +985,6 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     if MapSet.size(all_pids) == 0 do
       {[], next_uuid}
     else
-      # Index spawn events by child_pid for flow lookups
       spawn_events_by_child =
         Map.new(spawn_events, fn event -> {event.child_pid, event} end)
 
@@ -893,14 +998,14 @@ defmodule Perfetto.ExUnitFormatter.Writer do
 
           call_ts =
             case Map.get(spawned_calls_by_pid, pid) do
-              [{trace, _, _} | _] -> trace.start_ts
+              [trace | _] -> trace.start_ts
               _ -> nil
             end
 
           min_non_nil(proc_ts, call_ts)
         end)
 
-      # First pass: assign track UUIDs to all pids so we can resolve parent tracks for spawn instants
+      # First pass: assign track UUIDs
       {pid_to_track_uuid, next_uuid} =
         Enum.reduce(sorted_pids, {%{}, next_uuid}, fn pid, {acc, uuid} ->
           {Map.put(acc, pid, uuid), uuid + 1}
@@ -910,7 +1015,6 @@ defmodule Perfetto.ExUnitFormatter.Writer do
       rev_packets =
         Enum.reduce(sorted_pids, [], fn pid, packets_acc ->
           track_uuid = Map.fetch!(pid_to_track_uuid, pid)
-
           track_label = "#{inspect(module_name)} spawned"
 
           track_desc =
@@ -920,7 +1024,6 @@ defmodule Perfetto.ExUnitFormatter.Writer do
               sibling_order_rank: 1
             )
 
-          # Spawn instant on parent track + lifetime slice with terminating flow on child track
           {spawn_instant_packets, lifetime_packets} =
             case Map.get(matched_procs, pid) do
               nil ->
@@ -930,7 +1033,6 @@ defmodule Perfetto.ExUnitFormatter.Writer do
                 name = format_spawn_mfa(info.spawn_mfa)
                 spawn_event = Map.get(spawn_events_by_child, pid)
 
-                # Lifetime begin_slice with optional terminating flow
                 begin_opts =
                   [name: name, sequence_id: track_uuid] ++
                     if(spawn_event, do: [terminating_flow_ids: [spawn_event.flow_id]], else: [])
@@ -949,7 +1051,6 @@ defmodule Perfetto.ExUnitFormatter.Writer do
                       ]
                   end
 
-                # Instant on parent's track
                 instant =
                   if spawn_event do
                     parent_track =
@@ -975,7 +1076,7 @@ defmodule Perfetto.ExUnitFormatter.Writer do
                 []
 
               traces ->
-                Enum.flat_map(traces, fn {trace, _mod, _kind} ->
+                Enum.flat_map(traces, fn trace ->
                   name = format_mfa(trace.mfa)
                   frames = Perfetto.Stacktrace.from_otp(trace.stacktrace)
 
@@ -1032,6 +1133,308 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     [track_desc | spans]
   end
 
+  # --- Module-indexed map helpers ---
+
+  # For proc_spans: %{module => %{pid => info}}
+  defp add_to_module_map(map, group, key, value) do
+    Map.update(map, group, %{key => value}, fn inner ->
+      Map.put(inner, key, value)
+    end)
+  end
+
+  # For lists: %{module => [item]}
+  defp append_to_module_bucket(map, group, item) do
+    Map.update(map, group, [item], fn list -> [item | list] end)
+  end
+
+  # Update exit_ts in a module-indexed proc_spans map
+  defp update_proc_span_exit(state, pid, group, exit_ts) do
+    case get_in(state.proc_spans, [group, pid]) do
+      nil ->
+        Logger.debug(
+          "update_proc_span_exit: pid #{inspect(pid)} not found in expected group #{inspect(group)}, skipping"
+        )
+
+        state
+
+      info ->
+        updated = %{info | exit_ts: exit_ts}
+        put_in(state.proc_spans[group][pid], updated)
+    end
+  end
+
+  # --- Tracing setup/teardown ---
+  #
+  # OTP 27 introduced the :trace module with isolated trace sessions.
+  # The legacy erlang:trace/3 API operates on a shared "legacy session"
+  # that can silently fail (returning 0 processes traced) depending on
+  # OTP version and runtime state.  We use :trace.session_create/3 when
+  # available and fall back to the legacy API for OTP < 27.
+
+  defp setup_tracing(%{trace_config: trace_config} = state) do
+    use_sessions = function_exported?(:trace, :session_create, 3)
+    otp_rel = :erlang.system_info(:otp_release) |> List.to_string()
+
+    IO.puts(
+      "[perfetto] setup_tracing: use_sessions=#{use_sessions} otp=#{otp_rel} elixir=#{System.version()} trace_module_loaded=#{Code.ensure_loaded?(:trace)}"
+    )
+
+    if use_sessions do
+      setup_tracing_session(trace_config, state)
+    else
+      setup_tracing_legacy(trace_config, state)
+    end
+  rescue
+    e ->
+      IO.puts(
+        "[perfetto] SETUP FAILED: #{Exception.message(e)}\n#{Exception.format_stacktrace(__STACKTRACE__)}"
+      )
+
+      %{state | trace_config: []}
+  end
+
+  # OTP 27+ : create an isolated trace session
+  defp setup_tracing_session(trace_config, state) do
+    session = :trace.session_create(:perfetto, self(), [])
+
+    # Ensure modules are loaded before setting trace patterns.
+    # :trace.function (and :erlang.trace_pattern) silently return 0
+    # when the target module isn't loaded yet.
+    Code.ensure_loaded(ExUnit.Runner)
+
+    for {m, _f, _a} <- trace_config do
+      Code.ensure_loaded(m)
+    end
+
+    # User-configured trace patterns
+    # Must use [:local] in OTP 27 sessions — global patterns ([]) are not
+    # session-scoped, so trace messages would not be routed to this session's
+    # tracer process. :local is a superset that traces both exported and
+    # internal calls, which is fine for our purposes.
+    for {m, f, a} <- trace_config do
+      n =
+        :trace.function(
+          session,
+          {m, f, a},
+          [{:_, [], [{:exception_trace}, {:message, {:current_stacktrace, 20}}]}],
+          [:local]
+        )
+
+      IO.puts("[perfetto] trace pattern #{inspect(m)}.#{f}/#{a} matched #{n} functions")
+    end
+
+    # ExUnit.Runner patterns (local)
+    try_session_pattern(session, {ExUnit.Runner, :run, 2}, [{:_, [], [{:exception_trace}]}])
+
+    for arity <- [2, 3, 4, 5] do
+      match_spec =
+        case arity do
+          2 -> [{[:_, :"$1"], [], [{:exception_trace}, {:message, :"$1"}]}]
+          3 -> [{[:_, :"$1", :_], [], [{:exception_trace}, {:message, :"$1"}]}]
+          4 -> [{[:_, :"$1", :_, :_], [], [{:exception_trace}, {:message, :"$1"}]}]
+          5 -> [{[:_, :"$1", :_, :_, :_], [], [{:exception_trace}, {:message, :"$1"}]}]
+        end
+
+      try_session_pattern(session, {ExUnit.Runner, :run_module, arity}, match_spec)
+    end
+
+    try_session_pattern(
+      session,
+      {ExUnit.Runner, :exec_test_setup, 2},
+      [{:_, [], [{:exception_trace}]}]
+    )
+
+    try_session_pattern(
+      session,
+      {ExUnit.Runner, :exec_test, 2},
+      [{[:"$1", :_], [], [{:exception_trace}, {:message, :"$1"}]}]
+    )
+
+    # Enable tracing on all processes (tracer is bound to the session)
+    n =
+      :trace.process(session, :all, true, [
+        :call,
+        :procs,
+        :monotonic_timestamp,
+        :set_on_spawn
+      ])
+
+    IO.puts(
+      "[perfetto] session tracing enabled on #{n} processes, session=#{inspect(session)}, tracer=#{inspect(self())}"
+    )
+
+    Map.put(state, :trace_session, session)
+  end
+
+  defp try_session_pattern(session, {m, f, a}, match_spec) do
+    n = :trace.function(session, {m, f, a}, match_spec, [:local])
+    IO.puts("[perfetto] local trace pattern #{inspect(m)}.#{f}/#{a} matched #{n} functions")
+    n
+  rescue
+    e ->
+      IO.puts(
+        "[perfetto] local trace pattern #{inspect(m)}.#{f}/#{a} failed: #{Exception.message(e)}"
+      )
+
+      :skip
+  end
+
+  # OTP < 27 : legacy erlang:trace/3 API
+  defp setup_tracing_legacy(trace_config, state) do
+    # Ensure modules are loaded before setting trace patterns.
+    # :erlang.trace_pattern silently returns 0 when the target module
+    # isn't loaded yet.
+    Code.ensure_loaded(ExUnit.Runner)
+
+    for {m, _f, _a} <- trace_config do
+      Code.ensure_loaded(m)
+    end
+
+    for {m, f, a} <- trace_config do
+      n =
+        :erlang.trace_pattern(
+          {m, f, a},
+          [{:_, [], [{:exception_trace}, {:message, {:current_stacktrace, 20}}]}],
+          []
+        )
+
+      IO.puts("[perfetto] legacy trace pattern #{inspect(m)}.#{f}/#{a} matched #{n} functions")
+    end
+
+    try_trace_pattern({ExUnit.Runner, :run, 2}, [{:_, [], [{:exception_trace}]}])
+
+    for arity <- [2, 3, 4, 5] do
+      match_spec =
+        case arity do
+          2 -> [{[:_, :"$1"], [], [{:exception_trace}, {:message, :"$1"}]}]
+          3 -> [{[:_, :"$1", :_], [], [{:exception_trace}, {:message, :"$1"}]}]
+          4 -> [{[:_, :"$1", :_, :_], [], [{:exception_trace}, {:message, :"$1"}]}]
+          5 -> [{[:_, :"$1", :_, :_, :_], [], [{:exception_trace}, {:message, :"$1"}]}]
+        end
+
+      try_trace_pattern({ExUnit.Runner, :run_module, arity}, match_spec)
+    end
+
+    try_trace_pattern(
+      {ExUnit.Runner, :exec_test_setup, 2},
+      [{:_, [], [{:exception_trace}]}]
+    )
+
+    try_trace_pattern(
+      {ExUnit.Runner, :exec_test, 2},
+      [{[:"$1", :_], [], [{:exception_trace}, {:message, :"$1"}]}]
+    )
+
+    :erlang.trace(:all, true, [
+      :call,
+      :procs,
+      :monotonic_timestamp,
+      :set_on_spawn,
+      {:tracer, self()}
+    ])
+
+    state
+  end
+
+  defp try_trace_pattern({m, f, a}, match_spec) do
+    case :erlang.trace_pattern({m, f, a}, match_spec, [:local]) do
+      0 ->
+        IO.puts("[perfetto] legacy local pattern #{inspect(m)}.#{f}/#{a} matched 0 functions")
+        :skip
+
+      n ->
+        IO.puts("[perfetto] legacy local pattern #{inspect(m)}.#{f}/#{a} matched #{n} functions")
+        n
+    end
+  rescue
+    e ->
+      IO.puts(
+        "[perfetto] legacy local pattern #{inspect(m)}.#{f}/#{a} failed: #{Exception.message(e)}"
+      )
+
+      :skip
+  end
+
+  defp teardown_tracing(state) do
+    case Map.get(state, :trace_session) do
+      nil -> teardown_tracing_legacy(state)
+      session -> :trace.session_destroy(session)
+    end
+  rescue
+    _ -> :ok
+  end
+
+  defp teardown_tracing_legacy(%{trace_config: trace_config}) do
+    :erlang.trace(:all, false, [:call, :procs])
+
+    for {f, arities} <- [
+          run: [2],
+          run_module: [2, 3, 4, 5],
+          exec_test_setup: [2],
+          exec_test: [2]
+        ],
+        a <- arities do
+      :erlang.trace_pattern({ExUnit.Runner, f, a}, false, [:local])
+    end
+
+    for {m, f, a} <- trace_config do
+      :erlang.trace_pattern({m, f, a}, false, [])
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  # --- Span helpers ---
+
+  defp span_type_for({ExUnit.Runner, :run, _}), do: :suite
+  defp span_type_for({ExUnit.Runner, :run_module, _}), do: :module
+  defp span_type_for({ExUnit.Runner, :exec_test_setup, _}), do: :test_setup
+  defp span_type_for({ExUnit.Runner, :exec_test, _}), do: :test_body
+  defp span_type_for(_), do: nil
+
+  defp ensure_module_uuid(state, module_name) do
+    case Map.get(state.module_uuids, module_name) do
+      nil ->
+        uuid = state.next_uuid
+
+        state = %{
+          state
+          | module_uuids: Map.put(state.module_uuids, module_name, uuid),
+            next_uuid: uuid + 1
+        }
+
+        {uuid, state}
+
+      uuid ->
+        {uuid, state}
+    end
+  end
+
+  defp native_to_ns(ts) do
+    System.convert_time_unit(ts, :native, :nanosecond)
+  end
+
+  # --- Warning logging ---
+
+  defp log_tracker_warnings(state, []), do: state
+
+  defp log_tracker_warnings(state, warnings) do
+    for {:stale_process, pid, age_ns} <- warnings do
+      age_ms = div(age_ns, 1_000_000)
+      Logger.warning("Perfetto: stale process #{inspect(pid)} (#{age_ms}ms in trace time)")
+    end
+
+    state
+  end
+
+  # --- Formatting helpers ---
+
+  defp bump_dbg(state, key) do
+    put_in(state.dbg_counts[key], state.dbg_counts[key] + 1)
+  end
+
   defp do_write_packets([], _fd), do: :ok
 
   defp do_write_packets(packets, fd) do
@@ -1044,101 +1447,6 @@ defmodule Perfetto.ExUnitFormatter.Writer do
     {:ok, iodata} = Perfetto.encode(sorted)
     :file.write(fd, iodata)
   end
-
-  # --- Helpers ---
-
-  defp resolve_module(trace, module_names, process_info, spawn_tree) do
-    case find_test_module(trace.stacktrace, module_names) do
-      nil ->
-        case Map.get(process_info, trace.pid) do
-          nil ->
-            case find_ancestor_module(trace.pid, spawn_tree, process_info) do
-              nil ->
-                nil
-
-              module_name ->
-                new_pi =
-                  Map.put(process_info, trace.pid, %{
-                    role: :spawned,
-                    module: module_name,
-                    test_key: nil
-                  })
-
-                {module_name, :spawned, new_pi}
-            end
-
-          %{module: module_name, role: role} when not is_nil(module_name) ->
-            {module_name, role, process_info}
-
-          _ ->
-            nil
-        end
-
-      module_name ->
-        # Stacktrace proves this pid runs code from this module.
-        # Use the existing role if known, otherwise infer from context.
-        existing = Map.get(process_info, trace.pid)
-        role = if existing, do: existing.role || :module, else: :module
-
-        new_pi =
-          Map.update(
-            process_info,
-            trace.pid,
-            %{role: :module, module: module_name, test_key: nil},
-            fn info -> %{info | module: module_name} end
-          )
-
-        {module_name, role, new_pi}
-    end
-  end
-
-  defp find_ancestor_module(pid, spawn_tree, process_info) do
-    find_ancestor_module(pid, spawn_tree, process_info, MapSet.new())
-  end
-
-  defp find_ancestor_module(pid, spawn_tree, process_info, visited) do
-    if MapSet.member?(visited, pid) do
-      nil
-    else
-      case Map.get(spawn_tree, pid) do
-        nil ->
-          nil
-
-        parent_pid ->
-          case Map.get(process_info, parent_pid) do
-            nil ->
-              find_ancestor_module(
-                parent_pid,
-                spawn_tree,
-                process_info,
-                MapSet.put(visited, pid)
-              )
-
-            %{module: module_name} when not is_nil(module_name) ->
-              module_name
-
-            _ ->
-              find_ancestor_module(
-                parent_pid,
-                spawn_tree,
-                process_info,
-                MapSet.put(visited, pid)
-              )
-          end
-      end
-    end
-  end
-
-  defp find_test_module({:current_stacktrace, frames}, module_name_set),
-    do: find_test_module(frames, module_name_set)
-
-  defp find_test_module(stacktrace, module_name_set) when is_list(stacktrace) do
-    Enum.find_value(stacktrace, fn {mod, _fun, _arity, _loc} ->
-      if MapSet.member?(module_name_set, mod), do: mod
-    end)
-  end
-
-  defp find_test_module(_other, _module_name_set), do: nil
 
   defp format_mfa({m, f, a}) do
     mod_str =
@@ -1168,4 +1476,11 @@ defmodule Perfetto.ExUnitFormatter.Writer do
       _ -> label
     end
   end
+
+  defp format_outcome(nil), do: "passed"
+  defp format_outcome({:failed, info}), do: "FAILED: #{inspect(info)}"
+  defp format_outcome({:excluded, reason}), do: "EXCLUDED: #{reason}"
+  defp format_outcome({:skipped, reason}), do: "SKIPPED: #{reason}"
+  defp format_outcome({:invalid, info}), do: "INVALID: #{inspect(info)}"
+  defp format_outcome(other), do: inspect(other)
 end

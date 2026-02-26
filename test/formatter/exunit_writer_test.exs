@@ -122,12 +122,6 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
         {:trace_ts, pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok, ts2}
       )
 
-      # Flush the module so its spans get written
-      Writer.flush_module(writer, %{
-        module_name: MyApp.SomeTest,
-        test_states: %{}
-      })
-
       packets = flush_and_decode(writer, path)
 
       # Should have a track descriptor for the module
@@ -227,21 +221,16 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
         {:trace_ts, pid_skip, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok, ts6}
       )
 
-      # Close module span
+      # Send test outcomes eagerly (before module flush)
+      GenServer.cast(writer, {:test_outcome, {module, :"test passes"}, nil})
+      GenServer.cast(writer, {:test_outcome, {module, :"test fails"}, {:failed, %{}}})
+      GenServer.cast(writer, {:test_outcome, {module, :"test skipped"}, {:excluded, "reason"}})
+
+      # Close module span — triggers deferred flush
       send(
         writer,
         {:trace_ts, runner_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok, ts_mod_end}
       )
-
-      # Flush module with test states
-      Writer.flush_module(writer, %{
-        module_name: module,
-        test_states: %{
-          {module, :"test passes"} => nil,
-          {module, :"test fails"} => {:failed, %{}},
-          {module, :"test skipped"} => {:excluded, "reason"}
-        }
-      })
 
       packets = flush_and_decode(writer, path)
       begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
@@ -296,7 +285,6 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(5_000_000)}
       )
 
-      Writer.flush_module(writer, %{module_name: module, test_states: %{}})
       packets = flush_and_decode(writer, path)
 
       begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
@@ -347,7 +335,6 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(5_000_000)}
       )
 
-      Writer.flush_module(writer, %{module_name: module, test_states: %{}})
       packets = flush_and_decode(writer, path)
 
       begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
@@ -468,7 +455,6 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(5_000_000)}
       )
 
-      Writer.flush_module(writer, %{module_name: module, test_states: %{}})
       packets = flush_and_decode(writer, path)
 
       begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
@@ -520,7 +506,6 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(5_000_000)}
       )
 
-      Writer.flush_module(writer, %{module_name: module, test_states: %{}})
       packets = flush_and_decode(writer, path)
 
       # Should have a spawned track descriptor
@@ -623,11 +608,6 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(2_000_000)}
       )
 
-      Writer.flush_module(writer, %{
-        module_name: module,
-        test_states: %{{module, :"test race condition"} => nil}
-      })
-
       packets = flush_and_decode(writer, path)
       begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
 
@@ -729,11 +709,6 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
         {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
          mono_native(2_000_000)}
       )
-
-      Writer.flush_module(writer, %{
-        module_name: module,
-        test_states: %{{module, :"test normal order"} => nil}
-      })
 
       packets = flush_and_decode(writer, path)
       begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
@@ -843,11 +818,6 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(2_500_000)}
       )
 
-      Writer.flush_module(writer, %{
-        module_name: mod_a,
-        test_states: %{{mod_a, :"test a_thing"} => nil}
-      })
-
       # Module B
       send(
         writer,
@@ -875,11 +845,6 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(4_500_000)}
       )
 
-      Writer.flush_module(writer, %{
-        module_name: mod_b,
-        test_states: %{{mod_b, :"test b_thing"} => nil}
-      })
-
       packets = flush_and_decode(writer, path)
       begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
       names = Enum.map(begins, &event_name/1) |> Enum.reject(&is_nil/1)
@@ -895,11 +860,11 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
 
   describe "late data from spawned processes" do
     @tag :tmp_dir
-    test "trace events arriving after flush_module are attributed to the correct module track",
+    test "trace events from spawned child before module flush are on spawned track",
          %{tmp_dir: tmp_dir} do
-      # A spawned process outlives its module's flush_module call and later
-      # produces a traced function call.  The late event should still appear
-      # on the module's track (not the fallback "Traced Calls" track).
+      # A spawned child process produces a traced function call before the
+      # module flush (triggered by return_from run_module). The event should
+      # appear on a spawned track under the module.
       {writer, path} = start_writer(tmp_dir, trace_config: [{Process, :sleep, 1}])
       module_pid = self()
       child_pid = spawn(fn -> :ok end)
@@ -913,44 +878,38 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
          mono_native(1_000_000)}
       )
 
-      # 2. Spawn the child (associates child_pid with module via process_info)
+      # 2. Spawn the child (associates child_pid with module via ProcessTracker)
       send(
         writer,
         {:trace_ts, module_pid, :spawn, child_pid, {Task, :start, 1}, mono_native(2_000_000)}
       )
 
-      # 3. Close the module span
+      # 3. Child produces a traced call BEFORE module returns
+      send(
+        writer,
+        {:trace_ts, child_pid, :call, {Process, :sleep, [100]},
+         {:current_stacktrace, [{Process, :sleep, 1, []}, {Task.Supervised, :invoke_mfa, 2, []}]},
+         mono_native(2_500_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, child_pid, :return_from, {Process, :sleep, 1}, :ok, mono_native(2_800_000)}
+      )
+
+      # 4. Child exits
+      send(writer, {:trace_ts, child_pid, :exit, :normal, mono_native(2_900_000)})
+
+      # 5. Close the module span — triggers deferred flush
       send(
         writer,
         {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
          mono_native(3_000_000)}
       )
 
-      # 4. Flush the module — at this point the child hasn't produced any
-      #    traced calls yet, so its data won't be included.
-      Writer.flush_module(writer, %{module_name: module, test_states: %{}})
-
-      # 5. AFTER flush_module, the child produces a traced call (late data).
-      send(
-        writer,
-        {:trace_ts, child_pid, :call, {Process, :sleep, [100]},
-         {:current_stacktrace, [{Process, :sleep, 1, []}, {Task.Supervised, :invoke_mfa, 2, []}]},
-         mono_native(4_000_000)}
-      )
-
-      send(
-        writer,
-        {:trace_ts, child_pid, :return_from, {Process, :sleep, 1}, :ok, mono_native(5_000_000)}
-      )
-
-      # 6. Child exits
-      send(writer, {:trace_ts, child_pid, :exit, :normal, mono_native(6_000_000)})
-
-      # 7. Flush suite — this should re-partition late data to the module track
+      # 6. Flush suite
       packets = flush_and_decode(writer, path)
 
-      # The late Process.sleep call should appear as a slice on a spawned track
-      # under the module (not on the fallback "Traced Calls" track).
       begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
       sleep_events = Enum.filter(begins, fn pkt -> event_name(pkt) == "Process.sleep/1" end)
 
@@ -973,7 +932,9 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
         end)
 
       fallback_uuids = Enum.map(fallback_descs, fn pkt -> descriptor_data(pkt).uuid end)
-      refute sleep_track_uuid in fallback_uuids, "Late trace should NOT be on the fallback track"
+
+      refute sleep_track_uuid in fallback_uuids,
+             "Spawned trace should NOT be on the fallback track"
 
       # Verify the sleep event is on a spawned track parented to the module
       spawned_descs =
@@ -987,7 +948,87 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
         end)
 
       spawned_uuids = Enum.map(spawned_descs, fn pkt -> descriptor_data(pkt).uuid end)
-      assert sleep_track_uuid in spawned_uuids, "Late trace should be on a spawned process track"
+
+      assert sleep_track_uuid in spawned_uuids,
+             "Spawned trace should be on a spawned process track"
+    end
+
+    @tag :tmp_dir
+    test "late trace events after module flush go to fallback track",
+         %{tmp_dir: tmp_dir} do
+      # After return_from run_module triggers flush and prunes pids, any late
+      # events from those pids enter ProcessTracker as unknown pids and end up
+      # in the :unmatched/fallback bucket during drain.
+      {writer, path} = start_writer(tmp_dir, trace_config: [{Process, :sleep, 1}])
+      module_pid = self()
+      child_pid = spawn(fn -> :ok end)
+      Process.sleep(1)
+      module = MyApp.LateDataFallbackTest
+
+      # 1. Establish module context
+      send(
+        writer,
+        {:trace_ts, module_pid, :call, {ExUnit.Runner, :run_module, [nil, module]}, module,
+         mono_native(1_000_000)}
+      )
+
+      # 2. Spawn the child
+      send(
+        writer,
+        {:trace_ts, module_pid, :spawn, child_pid, {Task, :start, 1}, mono_native(2_000_000)}
+      )
+
+      # 3. Close the module span — triggers flush and prunes child_pid
+      send(
+        writer,
+        {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
+         mono_native(3_000_000)}
+      )
+
+      # 4. AFTER flush, child produces a traced call (late data from pruned pid)
+      send(
+        writer,
+        {:trace_ts, child_pid, :call, {Process, :sleep, [100]},
+         {:current_stacktrace, [{Process, :sleep, 1, []}, {Task.Supervised, :invoke_mfa, 2, []}]},
+         mono_native(4_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, child_pid, :return_from, {Process, :sleep, 1}, :ok, mono_native(5_000_000)}
+      )
+
+      # 5. Child exits
+      send(writer, {:trace_ts, child_pid, :exit, :normal, mono_native(6_000_000)})
+
+      # 6. Flush suite — late data goes to fallback since pid was pruned
+      packets = flush_and_decode(writer, path)
+
+      begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
+      sleep_events = Enum.filter(begins, fn pkt -> event_name(pkt) == "Process.sleep/1" end)
+
+      assert length(sleep_events) == 1, "Expected exactly one Process.sleep/1 slice"
+
+      [sleep_event] = sleep_events
+      sleep_track_uuid = event_data(sleep_event).track_uuid
+
+      # Late data from pruned pids goes to fallback track
+      descriptors = find_track_descriptors(packets)
+
+      fallback_descs =
+        Enum.filter(descriptors, fn pkt ->
+          desc = descriptor_data(pkt)
+
+          case desc.static_or_dynamic_name do
+            {:name, "Traced Calls"} -> true
+            _ -> false
+          end
+        end)
+
+      fallback_uuids = Enum.map(fallback_descs, fn pkt -> descriptor_data(pkt).uuid end)
+
+      assert sleep_track_uuid in fallback_uuids,
+             "Late trace from pruned pid should be on fallback track"
     end
 
     @tag :tmp_dir
@@ -1034,6 +1075,542 @@ defmodule Perfetto.ExUnitFormatter.WriterTest do
 
       fallback_uuids = Enum.map(fallback_descs, fn pkt -> descriptor_data(pkt).uuid end)
       assert sleep_track_uuid in fallback_uuids, "Unresolvable trace should be on fallback track"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Test outcome race: flush before outcome arrives
+  # ---------------------------------------------------------------------------
+
+  describe "test outcome race" do
+    @tag :tmp_dir
+    test "flush before outcome — records pending_outcome_spans, late outcome emits instant",
+         %{tmp_dir: tmp_dir} do
+      # Reproduce the race where return_from run_module (and thus flush) fires
+      # BEFORE the Formatter's {:test_outcome} cast arrives at the Writer.
+      {writer, path} = start_writer(tmp_dir)
+      module_pid = self()
+      test_pid = spawn(fn -> :ok end)
+      Process.sleep(1)
+      module = MyApp.OutcomeRaceTest
+
+      # 1. Module context
+      send(
+        writer,
+        {:trace_ts, module_pid, :call, {ExUnit.Runner, :run_module, [nil, module]}, module,
+         mono_native(1_000_000)}
+      )
+
+      # 2. Spawn the test pid and exec_test
+      send(
+        writer,
+        {:trace_ts, module_pid, :spawn, test_pid, {ExUnit.Runner, :spawn_test_monitor, 4},
+         mono_native(1_500_000)}
+      )
+
+      test_struct = %{module: module, name: :"test outcome race"}
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :call, {ExUnit.Runner, :exec_test, [test_struct, nil]}, test_struct,
+         mono_native(2_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok,
+         mono_native(3_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :exit, :shutdown, mono_native(3_100_000)}
+      )
+
+      # 3. Close module — triggers flush WITHOUT any test_outcome cast yet
+      send(
+        writer,
+        {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
+         mono_native(4_000_000)}
+      )
+
+      # Give writer time to process all messages before sending outcome
+      Process.sleep(50)
+
+      # 4. NOW send the late test_outcome (simulating Formatter backlog)
+      GenServer.cast(writer, {:test_outcome, {module, :"test outcome race"}, {:failed, %{}}})
+
+      # Give writer time to handle the cast
+      Process.sleep(50)
+
+      packets = flush_and_decode(writer, path)
+
+      # The test body slice should exist (without outcome in its name since
+      # outcome wasn't available at flush time)
+      begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
+      test_begins = Enum.filter(begins, fn pkt -> event_name(pkt) == "outcome race" end)
+      assert length(test_begins) == 1, "Test body slice should exist without FAIL prefix"
+
+      # An instant event should have been emitted for the late outcome
+      instants = find_events_by_type(packets, :TYPE_INSTANT)
+
+      outcome_instants =
+        Enum.filter(instants, fn pkt -> event_name(pkt) == "outcome" end)
+
+      assert length(outcome_instants) == 1,
+             "Late outcome should produce an instant event"
+
+      Process.exit(test_pid, :kill)
+    end
+
+    @tag :tmp_dir
+    test "outcome arrives before flush — normal annotation path", %{tmp_dir: tmp_dir} do
+      {writer, path} = start_writer(tmp_dir)
+      module_pid = self()
+      test_pid = spawn(fn -> :ok end)
+      Process.sleep(1)
+      module = MyApp.OutcomeNormalTest
+
+      send(
+        writer,
+        {:trace_ts, module_pid, :call, {ExUnit.Runner, :run_module, [nil, module]}, module,
+         mono_native(1_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, module_pid, :spawn, test_pid, {ExUnit.Runner, :spawn_test_monitor, 4},
+         mono_native(1_500_000)}
+      )
+
+      test_struct = %{module: module, name: :"test outcome normal"}
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :call, {ExUnit.Runner, :exec_test, [test_struct, nil]}, test_struct,
+         mono_native(2_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok,
+         mono_native(3_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :exit, :shutdown, mono_native(3_100_000)}
+      )
+
+      # Send outcome BEFORE module flush
+      GenServer.cast(writer, {:test_outcome, {module, :"test outcome normal"}, {:failed, %{}}})
+      Process.sleep(20)
+
+      # Now close module
+      send(
+        writer,
+        {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
+         mono_native(4_000_000)}
+      )
+
+      packets = flush_and_decode(writer, path)
+      begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
+      test_begins = Enum.filter(begins, fn pkt -> event_name(pkt) == "FAIL: outcome normal" end)
+
+      assert length(test_begins) == 1,
+             "Test name should have FAIL prefix when outcome arrives first"
+
+      # No instant events needed — outcome was applied directly
+      instants = find_events_by_type(packets, :TYPE_INSTANT)
+      outcome_instants = Enum.filter(instants, fn pkt -> event_name(pkt) == "outcome" end)
+      assert outcome_instants == [], "No instant event when outcome arrives before flush"
+
+      Process.exit(test_pid, :kill)
+    end
+
+    @tag :tmp_dir
+    test "pending_outcome_spans cleaned up during flush_suite", %{tmp_dir: tmp_dir} do
+      # Tests that never receive an outcome (e.g., killed test) still get
+      # their pending_outcome_spans cleaned up during flush_suite.
+      {writer, path} = start_writer(tmp_dir)
+      module_pid = self()
+      test_pid = spawn(fn -> :ok end)
+      Process.sleep(1)
+      module = MyApp.OrphanOutcomeTest
+
+      send(
+        writer,
+        {:trace_ts, module_pid, :call, {ExUnit.Runner, :run_module, [nil, module]}, module,
+         mono_native(1_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, module_pid, :spawn, test_pid, {ExUnit.Runner, :spawn_test_monitor, 4},
+         mono_native(1_500_000)}
+      )
+
+      test_struct = %{module: module, name: :"test orphan outcome"}
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :call, {ExUnit.Runner, :exec_test, [test_struct, nil]}, test_struct,
+         mono_native(2_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok,
+         mono_native(3_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :exit, :shutdown, mono_native(3_100_000)}
+      )
+
+      # Close module WITHOUT ever sending test_outcome
+      send(
+        writer,
+        {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
+         mono_native(4_000_000)}
+      )
+
+      # flush_suite should complete cleanly despite missing outcome
+      packets = flush_and_decode(writer, path)
+
+      begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
+      test_begins = Enum.filter(begins, fn pkt -> event_name(pkt) == "orphan outcome" end)
+      assert length(test_begins) == 1, "Test body slice should exist"
+
+      Process.exit(test_pid, :kill)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # exception_from on run_module
+  # ---------------------------------------------------------------------------
+
+  describe "exception_from on run_module" do
+    @tag :tmp_dir
+    test "exception_from run_module triggers deferred module flush", %{tmp_dir: tmp_dir} do
+      {writer, path} = start_writer(tmp_dir)
+      pid = self()
+      module = MyApp.ExceptionModuleTest
+
+      send(
+        writer,
+        {:trace_ts, pid, :call, {ExUnit.Runner, :run_module, [nil, module]}, module,
+         mono_native(1_000_000)}
+      )
+
+      test_struct = %{module: module, name: :"test in exception module"}
+
+      send(
+        writer,
+        {:trace_ts, pid, :call, {ExUnit.Runner, :exec_test, [test_struct, nil]}, test_struct,
+         mono_native(2_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, pid, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok,
+         mono_native(3_000_000)}
+      )
+
+      # Module exits via exception rather than normal return
+      send(
+        writer,
+        {:trace_ts, pid, :exception_from, {ExUnit.Runner, :run_module, 2}, {:error, :boom},
+         mono_native(4_000_000)}
+      )
+
+      packets = flush_and_decode(writer, path)
+      begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
+      names = Enum.map(begins, &event_name/1) |> Enum.reject(&is_nil/1)
+
+      assert "in exception module" in names,
+             "Test span should appear even when module exits via exception"
+
+      assert "MyApp.ExceptionModuleTest" in names or
+               inspect(module) in names,
+             "Module span should appear"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # register_seed streams handling
+  # ---------------------------------------------------------------------------
+
+  describe "register_seed stream handling" do
+    @tag :tmp_dir
+    test "child events buffered before seed registration are not lost", %{tmp_dir: tmp_dir} do
+      # Reproduce the bug where register_seed returns streams that are
+      # discarded in maybe_register_seed. A child's :spawned arrives BEFORE
+      # the parent is registered as a seed.
+      {writer, path} = start_writer(tmp_dir, trace_config: [{Process, :sleep, 1}])
+      module_pid = self()
+      test_pid = spawn(fn -> :ok end)
+      Process.sleep(1)
+      module = MyApp.SeedStreamTest
+
+      # 1. Child's :spawned arrives BEFORE parent is known as a seed
+      send(
+        writer,
+        {:trace_ts, test_pid, :spawned, module_pid, {ExUnit.Runner, :spawn_test_monitor, 4},
+         mono_native(900_000)}
+      )
+
+      # 2. Child produces a traced call while buffered
+      stacktrace = [{MyApp.SeedStreamTest, :test_seed, 1, [file: ~c"test.exs", line: 10]}]
+
+      send(
+        writer,
+        {:trace_ts, test_pid, :call, {Process, :sleep, [100]}, stacktrace, mono_native(950_000)}
+      )
+
+      # 3. Now the parent's :call for run_module arrives — this triggers
+      #    register_seed, which should release the child's buffered events
+      send(
+        writer,
+        {:trace_ts, module_pid, :call, {ExUnit.Runner, :run_module, [nil, module]}, module,
+         mono_native(1_000_000)}
+      )
+
+      # 4. Child returns from traced call
+      send(
+        writer,
+        {:trace_ts, test_pid, :return_from, {Process, :sleep, 1}, :ok, mono_native(1_100_000)}
+      )
+
+      # 5. Now parent spawns child (spawn-side, may arrive after spawned)
+      send(
+        writer,
+        {:trace_ts, module_pid, :spawn, test_pid, {ExUnit.Runner, :spawn_test_monitor, 4},
+         mono_native(900_000)}
+      )
+
+      # 6. Child exits and module completes
+      send(
+        writer,
+        {:trace_ts, test_pid, :exit, :shutdown, mono_native(1_200_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
+         mono_native(2_000_000)}
+      )
+
+      packets = flush_and_decode(writer, path)
+      begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
+      sleep_begins = Enum.filter(begins, fn pkt -> event_name(pkt) == "Process.sleep/1" end)
+
+      # BUG: This will fail if register_seed streams are discarded.
+      # The Process.sleep call was buffered in the child's pending buffer,
+      # and register_seed should have released it via streams.
+      assert length(sleep_begins) >= 1,
+             "Buffered child events released by register_seed should not be lost"
+
+      Process.exit(test_pid, :kill)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Concurrent modules with separate pids
+  # ---------------------------------------------------------------------------
+
+  describe "concurrent modules" do
+    @tag :tmp_dir
+    test "two modules running on different pids flush independently", %{tmp_dir: tmp_dir} do
+      {writer, path} = start_writer(tmp_dir)
+      pid_a = spawn(fn -> Process.sleep(:infinity) end)
+      pid_b = spawn(fn -> Process.sleep(:infinity) end)
+      Process.sleep(1)
+      mod_a = MyApp.ConcurrentA
+      mod_b = MyApp.ConcurrentB
+
+      # Both modules start
+      send(
+        writer,
+        {:trace_ts, pid_a, :call, {ExUnit.Runner, :run_module, [nil, mod_a]}, mod_a,
+         mono_native(1_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, pid_b, :call, {ExUnit.Runner, :run_module, [nil, mod_b]}, mod_b,
+         mono_native(1_000_000)}
+      )
+
+      # Tests in each module
+      test_a = %{module: mod_a, name: :"test concurrent_a"}
+      test_b = %{module: mod_b, name: :"test concurrent_b"}
+
+      send(
+        writer,
+        {:trace_ts, pid_a, :call, {ExUnit.Runner, :exec_test, [test_a, nil]}, test_a,
+         mono_native(1_500_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, pid_b, :call, {ExUnit.Runner, :exec_test, [test_b, nil]}, test_b,
+         mono_native(1_500_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, pid_a, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok,
+         mono_native(2_000_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, pid_b, :return_from, {ExUnit.Runner, :exec_test, 2}, :ok,
+         mono_native(2_000_000)}
+      )
+
+      # Module A finishes first
+      send(
+        writer,
+        {:trace_ts, pid_a, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
+         mono_native(3_000_000)}
+      )
+
+      # Module B finishes later
+      send(
+        writer,
+        {:trace_ts, pid_b, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
+         mono_native(4_000_000)}
+      )
+
+      packets = flush_and_decode(writer, path)
+      begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
+      names = Enum.map(begins, &event_name/1) |> Enum.reject(&is_nil/1)
+
+      assert "concurrent_a" in names
+      assert "concurrent_b" in names
+
+      # Each module should have its own track descriptor
+      descriptors = find_track_descriptors(packets)
+
+      test_descs =
+        Enum.filter(descriptors, fn pkt ->
+          descriptor_data(pkt).static_or_dynamic_name == {:name, "test"}
+        end)
+
+      # Two separate module tracks
+      assert length(test_descs) >= 2
+
+      for p <- [pid_a, pid_b], do: Process.exit(p, :kill)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Spawned child with transitive grandchild
+  # ---------------------------------------------------------------------------
+
+  describe "transitive spawn tracking" do
+    @tag :tmp_dir
+    test "grandchild spawned by child is associated with same module", %{tmp_dir: tmp_dir} do
+      {writer, path} = start_writer(tmp_dir)
+      module_pid = self()
+      child_pid = spawn(fn -> :ok end)
+      grandchild_pid = spawn(fn -> :ok end)
+      Process.sleep(1)
+      module = MyApp.TransitiveSpawnTest
+
+      # Module context
+      send(
+        writer,
+        {:trace_ts, module_pid, :call, {ExUnit.Runner, :run_module, [nil, module]}, module,
+         mono_native(1_000_000)}
+      )
+
+      # Module spawns child
+      send(
+        writer,
+        {:trace_ts, module_pid, :spawn, child_pid, {Task, :start, 1}, mono_native(2_000_000)}
+      )
+
+      # Child spawns grandchild
+      send(
+        writer,
+        {:trace_ts, child_pid, :spawn, grandchild_pid, {Task, :start, 1}, mono_native(2_500_000)}
+      )
+
+      # Both exit
+      send(writer, {:trace_ts, grandchild_pid, :exit, :normal, mono_native(3_000_000)})
+      send(writer, {:trace_ts, child_pid, :exit, :normal, mono_native(3_500_000)})
+
+      # Close module
+      send(
+        writer,
+        {:trace_ts, module_pid, :return_from, {ExUnit.Runner, :run_module, 2}, :ok,
+         mono_native(4_000_000)}
+      )
+
+      packets = flush_and_decode(writer, path)
+      descriptors = find_track_descriptors(packets)
+
+      # Both child and grandchild should produce spawned tracks under the module
+      spawned_descs =
+        Enum.filter(descriptors, fn pkt ->
+          desc = descriptor_data(pkt)
+
+          case desc.static_or_dynamic_name do
+            {:name, name} -> String.contains?(name, "spawned")
+            _ -> false
+          end
+        end)
+
+      assert length(spawned_descs) >= 2,
+             "Both child and grandchild should have spawned track descriptors"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # ProcessTracker drain with :unmatched group
+  # ---------------------------------------------------------------------------
+
+  describe "drain and unmatched group" do
+    @tag :tmp_dir
+    test "orphaned spawned process events surface in drain as unmatched", %{tmp_dir: tmp_dir} do
+      {writer, path} = start_writer(tmp_dir, trace_config: [{Process, :sleep, 1}])
+      orphan_parent = spawn(fn -> :ok end)
+      orphan_child = spawn(fn -> :ok end)
+      Process.sleep(1)
+
+      # orphan_child's :spawned arrives — parent never registered as seed
+      send(
+        writer,
+        {:trace_ts, orphan_child, :spawned, orphan_parent, {Task, :start, 1},
+         mono_native(1_000_000)}
+      )
+
+      # Traced call from orphan child
+      stacktrace = [{SomeModule, :do_thing, 1, []}]
+
+      send(
+        writer,
+        {:trace_ts, orphan_child, :call, {Process, :sleep, [100]}, stacktrace,
+         mono_native(1_500_000)}
+      )
+
+      send(
+        writer,
+        {:trace_ts, orphan_child, :return_from, {Process, :sleep, 1}, :ok, mono_native(2_000_000)}
+      )
+
+      # flush_suite should drain these orphaned events
+      packets = flush_and_decode(writer, path)
+      begins = find_events_by_type(packets, :TYPE_SLICE_BEGIN)
+      sleep_begins = Enum.filter(begins, fn pkt -> event_name(pkt) == "Process.sleep/1" end)
+
+      # Events should surface somewhere (either unmatched or fallback)
+      assert length(sleep_begins) >= 1,
+             "Orphaned child events should surface after drain"
     end
   end
 end

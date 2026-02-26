@@ -41,7 +41,6 @@ defmodule Perfetto.ExUnitFormatter do
   def init(_opts) do
     {:ok,
      %{
-       test_states: %{},
        writer: nil,
        output_path: nil
      }}
@@ -69,8 +68,7 @@ defmodule Perfetto.ExUnitFormatter do
     {:noreply,
      %{
        state
-       | test_states: %{},
-         writer: writer,
+       | writer: writer,
          output_path: path
      }}
   end
@@ -80,26 +78,10 @@ defmodule Perfetto.ExUnitFormatter do
     {:noreply, state}
   end
 
-  def handle_cast({:module_finished, test_module}, state) do
-    module_name = test_module.name
-
-    # Collect test_states for this module, send to writer
-    module_test_states =
-      for {{mod, _name} = key, test_state} <- state.test_states,
-          mod == module_name,
-          into: %{},
-          do: {key, test_state}
-
-    Writer.flush_module(state.writer, %{
-      module_name: module_name,
-      test_states: module_test_states
-    })
-
-    # Clean up test_states for this module
-    flushed_keys = Map.keys(module_test_states)
-    cleaned_test_states = Map.drop(state.test_states, flushed_keys)
-
-    {:noreply, %{state | test_states: cleaned_test_states}}
+  def handle_cast({:module_finished, _test_module}, state) do
+    # Module flush is now triggered by the Writer when it sees the
+    # return_from run_module trace. No-op here.
+    {:noreply, state}
   end
 
   def handle_cast({:test_started, _test}, state) do
@@ -107,9 +89,10 @@ defmodule Perfetto.ExUnitFormatter do
   end
 
   def handle_cast({:test_finished, test}, state) do
+    # Push test outcome eagerly to the Writer
     key = {test.module, test.name}
-    test_states = Map.put(state.test_states, key, test.state)
-    {:noreply, %{state | test_states: test_states}}
+    GenServer.cast(state.writer, {:test_outcome, key, test.state})
+    {:noreply, state}
   end
 
   def handle_cast({:suite_finished, _times_us}, state) do
@@ -158,7 +141,9 @@ defmodule Perfetto.ExUnitFormatter do
     |> Enum.map(&String.trim/1)
     |> Enum.flat_map(fn entry ->
       case parse_mfa(entry) do
-        {:ok, mfa} -> [mfa]
+        {:ok, mfa} ->
+          [mfa]
+
         :error ->
           Logger.warning("Perfetto: ignoring invalid trace_calls entry: #{inspect(entry)}")
           []
@@ -226,6 +211,7 @@ defmodule Perfetto.ExUnitFormatter do
 
   defp timestamp_suffix do
     {{y, mo, d}, {h, mi, s}} = :calendar.local_time()
+
     :io_lib.format("~4..0B~2..0B~2..0B_~2..0B~2..0B~2..0B", [y, mo, d, h, mi, s])
     |> IO.iodata_to_binary()
   end

@@ -31,6 +31,19 @@ defmodule Perfetto.ProcessTracker do
   C's `:spawn` of G is recorded as a waiter. When C resolves, its waiters
   are processed, resolving G in turn.
 
+  ## Staleness flushing
+
+  The tracker updates an internal timestamp watermark from each incoming event.
+  Periodically it sweeps all entries in `pending` — any whose oldest buffered
+  event is older than `stale_threshold` (in trace-time nanoseconds) behind the
+  current watermark are force-released into `streams` with an `:unmatched`
+  group, and a corresponding `{:stale_process, pid, age_ns}` warning is
+  appended. This runs on the trace event timebase, not wall-clock time, so it
+  is immune to processing lag from mailbox backlog.
+
+  The sweep is amortized: it runs only when the watermark has advanced by at
+  least `sweep_interval` nanoseconds since the last sweep.
+
   ## Seed processes
 
   Root processes are registered via `register_seed/3` with a known group,
@@ -40,9 +53,9 @@ defmodule Perfetto.ProcessTracker do
   ## API
 
   This module is a pure data structure (no GenServer). The owner feeds in raw
-  trace tuples via `handle_trace/2` and gets back `{tracker, streams}` where
-  `streams` is `%{pid => [events]}` — per-process event streams that are now
-  safe to process.
+  trace tuples via `handle_trace/2` and gets back `{tracker, streams, warnings}`
+  where `streams` is `%{pid => [events]}` — per-process event streams that are
+  now safe to process, and `warnings` is a list of `{:stale_process, pid, age_ns}`.
 
   At teardown, `drain/1` releases all still-pending buffers so their events
   are not lost.
@@ -51,7 +64,11 @@ defmodule Perfetto.ProcessTracker do
   defstruct processes: %{},
             pending: %{},
             spawn_tree: %{},
-            spawn_waiters: %{}
+            spawn_waiters: %{},
+            watermark: 0,
+            last_sweep_at: 0,
+            stale_threshold: :infinity,
+            sweep_interval: :infinity
 
   @typedoc """
   Per-process tracking state.
@@ -83,18 +100,53 @@ defmodule Perfetto.ProcessTracker do
           buffer: [tuple()]
         }
 
+  @type warning :: {:stale_process, pid(), non_neg_integer()}
+
   @type t :: %__MODULE__{
           processes: %{pid() => process_info()},
           pending: %{pid() => pending_info()},
           spawn_tree: %{pid() => pid()},
-          spawn_waiters: %{pid() => [{pid(), term(), term()}]}
+          spawn_waiters: %{pid() => [{pid(), term(), term()}]},
+          watermark: non_neg_integer(),
+          last_sweep_at: non_neg_integer(),
+          stale_threshold: non_neg_integer() | :infinity,
+          sweep_interval: non_neg_integer() | :infinity
         }
 
   @doc """
-  Creates a new empty tracker.
+  Creates a new empty tracker with default options (no staleness flushing).
   """
   @spec new() :: t()
   def new, do: %__MODULE__{}
+
+  @doc """
+  Creates a new tracker with options.
+
+  ## Options
+
+  - `:stale_threshold` — nanoseconds of trace time before a pending process
+    is considered stale and force-released with `:unmatched` group.
+    Default: `:infinity` (no staleness flushing).
+  - `:sweep_interval` — nanoseconds of watermark advance between sweeps.
+    Default: `stale_threshold / 4` when `stale_threshold` is set, `:infinity` otherwise.
+  """
+  @spec new(keyword()) :: t()
+  def new(opts) when is_list(opts) do
+    threshold = Keyword.get(opts, :stale_threshold, :infinity)
+
+    interval =
+      Keyword.get_lazy(opts, :sweep_interval, fn ->
+        case threshold do
+          :infinity -> :infinity
+          n when is_integer(n) -> div(n, 4)
+        end
+      end)
+
+    %__MODULE__{
+      stale_threshold: threshold,
+      sweep_interval: interval
+    }
+  end
 
   @doc """
   Registers a seed process with a known group. Seed processes are the roots of
@@ -103,6 +155,9 @@ defmodule Perfetto.ProcessTracker do
   If any children of this seed are already pending (their `:spawned` arrived
   before the seed was registered), they are resolved and their buffered events
   are returned in `streams`.
+
+  Returns `{tracker, streams}` (no warnings — seed registration resolves
+  children deterministically).
   """
   @spec register_seed(t(), pid(), term()) :: {t(), streams()}
   def register_seed(%__MODULE__{} = tracker, pid, group) do
@@ -125,9 +180,10 @@ defmodule Perfetto.ProcessTracker do
   @type streams :: %{pid() => [tuple()]}
 
   @doc """
-  Feeds a raw trace message into the tracker. Returns `{tracker, streams}`
+  Feeds a raw trace message into the tracker. Returns `{tracker, streams, warnings}`
   where `streams` is `%{pid => [events]}` — per-process event lists whose
-  originating process now has a known group, in stream order.
+  originating process now has a known group, in stream order; and `warnings`
+  is a list of `{:stale_process, pid, age_ns}` for any stale entries flushed.
 
   Handles these trace message shapes:
 
@@ -139,42 +195,56 @@ defmodule Perfetto.ProcessTracker do
   - `{:trace_ts, pid, :exit, reason, ts}` — process exit
   - Any other trace tuple — buffered if pid is pending, passed through otherwise
   """
-  @spec handle_trace(t(), tuple()) :: {t(), streams()}
+  @spec handle_trace(t(), tuple()) :: {t(), streams(), [warning()]}
   def handle_trace(%__MODULE__{} = tracker, {:trace_ts, parent, :spawn, child, mfa, ts}) do
-    handle_spawn(tracker, parent, child, mfa, ts)
+    tracker = update_watermark(tracker, ts)
+    {tracker, streams} = handle_spawn(tracker, parent, child, mfa, ts)
+    maybe_sweep_stale(tracker, streams)
   end
 
   def handle_trace(%__MODULE__{} = tracker, {:trace_ts, child, :spawned, parent, mfa, ts}) do
-    handle_spawned(tracker, parent, child, mfa, ts)
+    tracker = update_watermark(tracker, ts)
+    {tracker, streams} = handle_spawned(tracker, parent, child, mfa, ts)
+    maybe_sweep_stale(tracker, streams)
   end
 
   def handle_trace(%__MODULE__{} = tracker, {:trace_ts, pid, :exit, _reason, ts} = msg) do
-    case Map.get(tracker.pending, pid) do
-      nil ->
-        tracker = record_exit(tracker, pid, ts)
-        {tracker, %{pid => [msg]}}
+    tracker = update_watermark(tracker, ts)
 
-      pending ->
-        tracker = put_in(tracker.pending[pid], %{pending | buffer: [msg | pending.buffer]})
-        {tracker, %{}}
-    end
+    {tracker, streams} =
+      case Map.get(tracker.pending, pid) do
+        nil ->
+          tracker = record_exit(tracker, pid, ts)
+          {tracker, %{pid => [msg]}}
+
+        pending ->
+          tracker = put_in(tracker.pending[pid], %{pending | buffer: [msg | pending.buffer]})
+          {tracker, %{}}
+      end
+
+    maybe_sweep_stale(tracker, streams)
   end
 
   def handle_trace(%__MODULE__{} = tracker, msg) when is_tuple(msg) and tuple_size(msg) >= 3 do
+    ts = elem(msg, tuple_size(msg) - 1)
+    tracker = update_watermark(tracker, ts)
     pid = elem(msg, 1)
 
-    case Map.get(tracker.pending, pid) do
-      nil ->
-        {tracker, %{pid => [msg]}}
+    {tracker, streams} =
+      case Map.get(tracker.pending, pid) do
+        nil ->
+          {tracker, %{pid => [msg]}}
 
-      pending ->
-        tracker = put_in(tracker.pending[pid], %{pending | buffer: [msg | pending.buffer]})
-        {tracker, %{}}
-    end
+        pending ->
+          tracker = put_in(tracker.pending[pid], %{pending | buffer: [msg | pending.buffer]})
+          {tracker, %{}}
+      end
+
+    maybe_sweep_stale(tracker, streams)
   end
 
   def handle_trace(%__MODULE__{} = tracker, _msg) do
-    {tracker, %{}}
+    {tracker, %{}, []}
   end
 
   @doc """
@@ -208,19 +278,25 @@ defmodule Perfetto.ProcessTracker do
   Drains all pending buffers, releasing their events regardless of state.
   Used at teardown to ensure no events are lost.
 
-  Returns `{tracker, released_events}` where all pending buffers have been flushed
-  and the pending map is empty.
+  Returns `{tracker, streams, warnings}` where all pending buffers have been
+  flushed and the pending map is empty. Warnings include
+  `{:stale_process, pid, age_ns}` for each drained pid.
   """
-  @spec drain(t()) :: {t(), streams()}
+  @spec drain(t()) :: {t(), streams(), [warning()]}
   def drain(%__MODULE__{} = tracker) do
-    {streams, tracker} =
-      Enum.reduce(tracker.pending, {%{}, tracker}, fn {child_pid, pending}, {acc, trk} ->
+    watermark = tracker.watermark
+
+    {streams, warnings, tracker} =
+      Enum.reduce(tracker.pending, {%{}, [], tracker}, fn {child_pid, pending},
+                                                          {acc, warns, trk} ->
         trk = ensure_process_entry(trk, child_pid, pending)
-        {Map.put(acc, child_pid, :lists.reverse(pending.buffer)), trk}
+        age = oldest_event_age(pending, watermark)
+        warns = [{:stale_process, child_pid, age} | warns]
+        {Map.put(acc, child_pid, :lists.reverse(pending.buffer)), warns, trk}
       end)
 
     tracker = %{tracker | pending: %{}, spawn_waiters: %{}}
-    {tracker, streams}
+    {tracker, streams, warnings}
   end
 
   @doc """
@@ -239,6 +315,79 @@ defmodule Perfetto.ProcessTracker do
   end
 
   # -- Private --
+
+  defp update_watermark(tracker, ts) when is_integer(ts) and ts > 0 do
+    if ts > tracker.watermark do
+      %{tracker | watermark: ts}
+    else
+      tracker
+    end
+  end
+
+  defp update_watermark(tracker, _ts), do: tracker
+
+  # Amortized staleness sweep. Only runs when watermark has advanced by
+  # at least sweep_interval since the last sweep.
+  defp maybe_sweep_stale(tracker, streams) do
+    case tracker.stale_threshold do
+      :infinity ->
+        {tracker, streams, []}
+
+      threshold ->
+        interval = tracker.sweep_interval
+        gap = tracker.watermark - tracker.last_sweep_at
+
+        if is_integer(interval) and gap >= interval do
+          sweep_stale(tracker, streams, threshold)
+        else
+          {tracker, streams, []}
+        end
+    end
+  end
+
+  defp sweep_stale(tracker, streams, threshold) do
+    watermark = tracker.watermark
+
+    {stale_pids, warnings} =
+      Enum.reduce(tracker.pending, {[], []}, fn {pid, pending}, {pids, warns} ->
+        age = oldest_event_age(pending, watermark)
+
+        if age >= threshold do
+          {[{pid, pending} | pids], [{:stale_process, pid, age} | warns]}
+        else
+          {pids, warns}
+        end
+      end)
+
+    if stale_pids == [] do
+      tracker = %{tracker | last_sweep_at: watermark}
+      {tracker, streams, []}
+    else
+      {new_streams, tracker} =
+        Enum.reduce(stale_pids, {%{}, tracker}, fn {pid, pending}, {acc, trk} ->
+          trk = ensure_process_entry_with_group(trk, pid, pending, :unmatched)
+          buffer = :lists.reverse(pending.buffer)
+          trk = %{trk | pending: Map.delete(trk.pending, pid)}
+          {Map.put(acc, pid, buffer), trk}
+        end)
+
+      tracker = %{tracker | last_sweep_at: watermark}
+      {tracker, merge_streams(streams, new_streams), warnings}
+    end
+  end
+
+  defp oldest_event_age(%{oldest_ts: oldest_ts}, watermark)
+       when is_integer(oldest_ts) and oldest_ts > 0 do
+    max(watermark - oldest_ts, 0)
+  end
+
+  defp oldest_event_age(_pending, _watermark), do: 0
+
+  defp extract_ts(msg) when is_tuple(msg) do
+    elem(msg, tuple_size(msg) - 1)
+  end
+
+  defp extract_ts(_), do: 0
 
   defp handle_spawn(tracker, parent, child, mfa, ts) do
     spawn_msg = {:trace_ts, parent, :spawn, child, mfa, ts}
@@ -284,7 +433,8 @@ defmodule Perfetto.ProcessTracker do
 
       true ->
         # New child, parent's :spawn not yet seen — create pending entry
-        pending = %{parent: parent, mfa: mfa, ts: ts, buffer: [spawned_msg]}
+        oldest_ts = extract_ts(spawned_msg)
+        pending = %{parent: parent, mfa: mfa, ts: ts, buffer: [spawned_msg], oldest_ts: oldest_ts}
         tracker = put_in(tracker.pending[child], pending)
         {tracker, %{}}
     end
@@ -351,6 +501,29 @@ defmodule Perfetto.ProcessTracker do
 
       info = %{
         group: parent_group,
+        spawn_mfa: pending.mfa,
+        spawn_ts: pending.ts,
+        exit_ts: nil
+      }
+
+      tracker = put_in(tracker.processes[pid], info)
+      put_in(tracker.spawn_tree[pid], pending.parent)
+    end
+  end
+
+  defp ensure_process_entry_with_group(tracker, pid, pending, group) do
+    if Map.has_key?(tracker.processes, pid) do
+      # Update group to the forced value if current group is nil
+      case tracker.processes[pid] do
+        %{group: nil} = info ->
+          put_in(tracker.processes[pid], %{info | group: group})
+
+        _ ->
+          tracker
+      end
+    else
+      info = %{
+        group: group,
         spawn_mfa: pending.mfa,
         spawn_ts: pending.ts,
         exit_ts: nil

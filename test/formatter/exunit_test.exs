@@ -353,11 +353,10 @@ defmodule Perfetto.ExUnitFormatterTest do
       assert {:ok, decoded} = Perfetto.decode(binary)
       assert length(decoded.packet) > 0
 
-      # Use :sys.get_state to verify the formatter's test_states map is empty
-      # after both modules have been flushed. The suite_finished handler doesn't
-      # clear it, but both module flushes should have drained all entries.
-      state = :sys.get_state(pid)
-      assert state.test_states == %{}
+      # Test outcomes are now pushed eagerly to the Writer (not stored in the
+      # Formatter), so there is no test_states map to check. The Writer's
+      # module-indexed buckets ensure no cross-contamination between modules.
+      # The fact that we got a valid trace file above verifies correctness.
 
       GenServer.stop(pid)
     end
