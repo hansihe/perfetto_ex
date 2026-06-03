@@ -45,10 +45,7 @@ defmodule Perfetto do
       )
   """
 
-  @perfetto_schema "protos/perfetto_trace.binpb"
-                   |> File.read!()
-                   |> MiniPB.decode_descriptor_set!()
-                   |> MiniPB.compile()
+  alias Perfetto.Schema
 
   @default_sequence_id 1
 
@@ -58,7 +55,7 @@ defmodule Perfetto do
   Returns `{:ok, iodata}` on success.
   """
   def encode(packets) when is_list(packets) do
-    MiniPB.encode(@perfetto_schema, :"perfetto.protos.Trace", %{packet: packets})
+    Schema.encode(%{packet: packets}, :"perfetto.protos.Trace")
   end
 
   @doc """
@@ -67,7 +64,7 @@ defmodule Perfetto do
   Returns `{:ok, map}` on success.
   """
   def decode(binary) when is_binary(binary) do
-    MiniPB.decode(@perfetto_schema, :"perfetto.protos.Trace", binary)
+    Schema.decode(binary, :"perfetto.protos.Trace")
   end
 
   @doc """
@@ -276,12 +273,33 @@ defmodule Perfetto do
         event
 
       counters ->
-        {uuids, values} = Enum.unzip(counters)
+        {float_counters, int_counters} =
+          Enum.split_with(counters, fn {_uuid, v} -> is_float(v) end)
 
         event
-        |> Map.put(:extra_counter_track_uuids, uuids)
-        |> Map.put(:extra_counter_values, values)
+        |> put_int_counters(int_counters)
+        |> put_float_counters(float_counters)
     end
+  end
+
+  defp put_int_counters(event, []), do: event
+
+  defp put_int_counters(event, counters) do
+    {uuids, values} = Enum.unzip(counters)
+
+    event
+    |> Map.put(:extra_counter_track_uuids, uuids)
+    |> Map.put(:extra_counter_values, values)
+  end
+
+  defp put_float_counters(event, []), do: event
+
+  defp put_float_counters(event, counters) do
+    {uuids, values} = Enum.unzip(counters)
+
+    event
+    |> Map.put(:extra_double_counter_track_uuids, uuids)
+    |> Map.put(:extra_double_counter_values, values)
   end
 
   defp put_flow_ids(event, opts) do

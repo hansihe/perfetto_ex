@@ -21,7 +21,7 @@ defmodule Perfetto.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:minipb, "~> 1.0"}
+      {:pb, "~> 0.1"}
     ]
   end
 end
